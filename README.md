@@ -23,6 +23,14 @@ vLLM Docker image `vllm/vllm-openai:v0.34.0`. [Upstream release](https://github.
 
 > **Fork Enhancements (`ctsgzs/vLLM-2080Ti-Definitive`, based on [`weicj/vLLM-2080Ti-Definitive`](https://github.com/weicj/vLLM-2080Ti-Definitive))**:
 > Adds a native CUDA C++ SM75 WMMA QSA sparse attention kernel (`qsa_sm75_sparse.cu`), cuBLAS QSA indexer prefill fast path, 8-thread async PLE SSD prefetch, `W4A16-FP8PLE` (`compressed-tensors`) + DFlash2 support (`3×256K` FP8 KV), and cross-restart NVMe SSD KV Cache persistence (`OffloadingConnector` + hourly pruner). See **[Qwen4 SM75 Optimization & SSD KV Guide](docs/QWEN4_SM75_OPTIMIZATION.md)** ([简体中文](docs/QWEN4_SM75_OPTIMIZATION.zh-CN.md)).
+>
+> **Fork Validated Benchmarks** *(2× RTX 2080 Ti 22GB, TP=2, 250W, `Qwen4-35B-A3B-W4A16-FP8PLE`, FP8 KV `889,953` tokens / `3.39× 256K`, DFlash2 `k=7`, `flashqla_legacy`)*:
+>
+> | Benchmark | Optimized SM75 (`ctsgzs` Fork) | Pre-Opt Baseline |
+> | :--- | :--- | :--- |
+> | **Cold Prefill Scaling (4K–64K)** | **4,985 / 4,999 / 4,978 / 4,923 / 4,750 tok/s** (4K / 8K / 16K / 32K / 64K) | 1,795 tok/s (16K) / 2,113 tok/s (32K, 220W) |
+> | **6-Task Multi-Turn Ops Tool-Calling** | **6/6 PASS (0 parse err), `150.3 tok/s`**, 80.95s LLM, DFlash2 accept `3.85` | 6/6 PASS, `130.5 tok/s`, 99.22s LLM, accept `3.68` |
+> | **32K Cross-Restart NVMe SSD KV Cache** | **TTFT `0.977s`** (`29,952 / 32,197` ≈ **93%** SSD hit after full `docker restart`, exact recall) | Cold TTFT `7.285s` (**7.5×** speedup) |
 
 This repository maintains the SM75 patches, FlashQLA extension, launcher,
 and hardware profiles.
