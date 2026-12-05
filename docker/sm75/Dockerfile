@@ -122,11 +122,19 @@ RUN --mount=type=bind,source=docker/sm75/deepseek-v41,target=/deepseek-v41 \
         "$site/vllm_gguf_plugin/deepseek_v41_checkpoint.py" "$site/vllm_gguf_plugin/deepseek_v41_loader.py" \
         "$site/vllm_gguf_plugin/quantization/sm75_gate_up.py"
 
-# Qwen4 checkpoint registration from vllm/vllm-openai:qwen4 (f247de72).
+# Qwen4 checkpoint registration from vllm/vllm-openai:qwen4 (f247de72),
+# plus SM75 WMMA QSA sparse attention kernel, cuBLAS indexer fast path,
+# 8-thread async PLE SSD prefetch, and W4A16-FP8PLE DFlash2 support.
 RUN --mount=type=bind,source=docker/sm75/qwen4,target=/qwen4-patches \
     set -eux; \
     site=$(python3 -c 'import importlib.metadata as m; print(m.distribution("vllm").locate_file(""))'); \
     patch --directory="$site" --strip=1 --batch --forward --fuzz=0 < /qwen4-patches/checkpoint.patch; \
     patch --directory="$site" --strip=1 --batch --forward --fuzz=0 < /qwen4-patches/dflash2.patch; \
     patch --directory="$site" --strip=1 --batch --forward --fuzz=0 < /qwen4-patches/kv-page-rebind.patch; \
-    patch --directory="$site" --strip=1 --batch --forward --fuzz=0 < /qwen4-patches/qsa-sm75.patch
+    patch --directory="$site" --strip=1 --batch --forward --fuzz=0 < /qwen4-patches/qsa-sm75.patch; \
+    patch --directory="$site" --strip=1 --batch --forward --fuzz=0 < /qwen4-patches/sm75-qsa-ple-opt.patch; \
+    TORCH_CUDA_ARCH_LIST=7.5 MAX_JOBS=8 python3 -c 'from torch.utils.cpp_extension import load; load(name="_qsa_sm75_sparse", sources=["/qwen4-patches/qsa_sm75_sparse.cu"], build_directory="/tmp/qsa_build", extra_cuda_cflags=["-O3"], extra_cflags=["-O3"])'; \
+    install -m 0644 /tmp/qsa_build/_qsa_sm75_sparse.so "$site/_qsa_sm75_sparse.so"; \
+    rm -rf /tmp/qsa_build; \
+    python3 -c 'import torch, _qsa_sm75_sparse; print(_qsa_sm75_sparse)'; \
+    python3 -m compileall -q "$site/vllm/models/qwen4_exp/nvidia" "$site/vllm/model_executor/models/config.py"

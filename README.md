@@ -21,6 +21,9 @@ For usage feedback, feature requests, and community discussion, join the
 Current version is `v0.3.4` on branch `0.3.x`, based on the official
 vLLM Docker image `vllm/vllm-openai:v0.34.0`. [Upstream release](https://github.com/vllm-project/vllm/releases/tag/v0.34.0)
 
+> **Fork Enhancements (`ctsgzs/vLLM-2080Ti-Definitive`, based on [`weicj/vLLM-2080Ti-Definitive`](https://github.com/weicj/vLLM-2080Ti-Definitive))**:
+> Adds a native CUDA C++ SM75 WMMA QSA sparse attention kernel (`qsa_sm75_sparse.cu`), cuBLAS QSA indexer prefill fast path, 8-thread async PLE SSD prefetch, `W4A16-FP8PLE` (`compressed-tensors`) + DFlash2 support (`3×256K` FP8 KV), and cross-restart NVMe SSD KV Cache persistence (`OffloadingConnector` + hourly pruner). See **[Qwen4 SM75 Optimization & SSD KV Guide](docs/QWEN4_SM75_OPTIMIZATION.md)** ([简体中文](docs/QWEN4_SM75_OPTIMIZATION.zh-CN.md)).
+
 This repository maintains the SM75 patches, FlashQLA extension, launcher,
 and hardware profiles.
 

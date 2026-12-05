@@ -20,6 +20,9 @@ profile 和验证资料。它基于上游 vLLM。再发布派生版本时必须�
 当前版本为 `v0.3.4`，分支为 `0.3.x`，基于官方 vLLM Docker 镜像
 `vllm/vllm-openai:v0.34.0`。 [上游发行版](https://github.com/vllm-project/vllm/releases/tag/v0.34.0)
 
+> **本 Fork 增强说明（`ctsgzs/vLLM-2080Ti-Definitive`，基于 [`weicj/vLLM-2080Ti-Definitive`](https://github.com/weicj/vLLM-2080Ti-Definitive)）**：
+> 新增原生 CUDA C++ SM75 WMMA QSA 稀疏注意力内核（`qsa_sm75_sparse.cu`）、SM75 QSA Indexer cuBLAS 快路径、8 线程异步 PLE SSD 预取、`W4A16-FP8PLE`（`compressed-tensors`）+ DFlash2 支持（`3×256K` FP8 KV），以及跨容器重启的 NVMe 硬盘 KV 缓存持久化方案与自动清理脚本。详见 **[双 2080 Ti Qwen4 优化与硬盘 KV 缓存复现指南](docs/QWEN4_SM75_OPTIMIZATION.zh-CN.md)**（[English](docs/QWEN4_SM75_OPTIMIZATION.md)）。
+
 仓库维护 SM75 补丁、FlashQLA 扩展、启动脚本和硬件 profile。
 
 0.3.x 分支起，使用 Docker 部署。需要宿主机原生构建的用户可使用 [0.2.x 发行版](https://github.com/weicj/vLLM-2080Ti-Definitive/releases/tag/v0.2.2-post3)。
