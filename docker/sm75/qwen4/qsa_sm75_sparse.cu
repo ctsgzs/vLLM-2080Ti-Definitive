@@ -1,10 +1,7 @@
 #include <torch/extension.h>
 #include <c10/cuda/CUDAStream.h>
 #include <cuda_fp16.h>
-#include <mma.h>
 #include <stdint.h>
-
-using namespace nvcuda;
 
 namespace {
 
@@ -20,6 +17,26 @@ __device__ __forceinline__ void decode_fp8x4_to_half2x2(
     asm("prmt.b32 %0, %1, %2, 0x7261;" : "=r"(h23) : "r"(rot), "r"(high));
     h01 &= 0xBF80BF80u;
     h23 &= 0xBF80BF80u;
+}
+
+__device__ __forceinline__ void mma_m16n8k8_f32_f16(
+    float& d0, float& d1, float& d2, float& d3,
+    uint32_t a0, uint32_t a1,
+    uint32_t b0,
+    float c0, float c1, float c2, float c3
+) {
+    asm volatile(
+        "mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 "
+        "{%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};\n"
+        : "=f"(d0), "=f"(d1), "=f"(d2), "=f"(d3)
+        : "r"(a0), "r"(a1), "r"(b0), "f"(c0), "f"(c1), "f"(c2), "f"(c3)
+    );
+}
+
+__device__ __forceinline__ uint32_t pack_half2_u32(half a, half b) {
+    uint16_t ua = *reinterpret_cast<const uint16_t*>(&a);
+    uint16_t ub = *reinterpret_cast<const uint16_t*>(&b);
+    return static_cast<uint32_t>(ua) | (static_cast<uint32_t>(ub) << 16);
 }
 
 __device__ __forceinline__ void load_decode_kv_tile(
@@ -52,7 +69,13 @@ __device__ __forceinline__ void load_decode_kv_tile(
     }
 }
 
-__global__ void qsa_sparse_paged_sm75_wmma_kernel(
+// Turing SM75 native PTX m16n8k8 QSA sparse attention kernel:
+//   - 100% Tensor Core occupancy (N=8 heads, zero padding rows)
+//   - Q resident in registers (eliminates s_q[16][264])
+//   - PV accumulators resident in registers acc[4][4] (eliminates s_acc[8][256])
+//   - ~10.9 KiB shared memory -> 4-5 CTAs/SM vs 2 CTAs/SM previously
+//   - exp2f with folded log2(e) for fast online softmax
+__global__ __launch_bounds__(128, 4) void qsa_sparse_paged_sm75_mma_kernel(
     const half* __restrict__ q_ptr,
     const uint8_t* __restrict__ k_cache_ptr,
     const uint8_t* __restrict__ v_cache_ptr,
@@ -78,16 +101,18 @@ __global__ void qsa_sparse_paged_sm75_wmma_kernel(
     int page_size,
     int page_table_width,
     int topk,
-    float eff_qk_scale,
+    float eff_qk_scale_log2e,
     float eff_v_scale
 ) {
     const int row = blockIdx.x;
     const int tid = threadIdx.x;
     const int warp_id = tid >> 5;
     const int lane_id = tid & 31;
+    const int group_id = lane_id >> 2;   // 0..7
+    const int tid_in_g = lane_id & 3;    // 0..3
 
-    int raw_vc = indices_ptr[static_cast<int64_t>(row) * stride_idx_row + topk];
-    int valid_count = raw_vc < topk ? raw_vc : topk;
+    const int raw_vc = indices_ptr[static_cast<int64_t>(row) * stride_idx_row + topk];
+    const int valid_count = raw_vc < topk ? raw_vc : topk;
     if (valid_count <= 0) {
         const half zero_h = __float2half(0.0f);
         #pragma unroll
@@ -99,11 +124,10 @@ __global__ void qsa_sparse_paged_sm75_wmma_kernel(
         return;
     }
 
-    __shared__ __align__(16) half s_q[16][264];
+    // Total shared memory: 8448B + 2048B + 256B + 352B ~= 11.1 KiB
     __shared__ __align__(16) half s_kv[16][264];
-    __shared__ __align__(16) float s_acc[8][256];
-    __shared__ __align__(16) float s_tmp[4][16][16];
-    __shared__ __align__(16) half s_p[16][24];
+    __shared__ __align__(16) float s_qk[4][16][8];
+    __shared__ __align__(16) half s_p[8][16];
     __shared__ float s_m[8];
     __shared__ float s_l[8];
     __shared__ float s_alpha[8];
@@ -111,26 +135,27 @@ __global__ void qsa_sparse_paged_sm75_wmma_kernel(
     __shared__ int64_t s_v_off[16];
     __shared__ uint8_t s_valid[16];
 
-    // Load Q rows 0..7 and zero padding rows 8..15
+    // Load warp's 64-dim slice of Q directly into registers (B fragment for m16n8k8):
+    // B[k = 2*tid_in_g .. 2*tid_in_g+1, n = group_id] = Q[head = group_id, d_warp + kk*8 + 2*tid_in_g]
+    const int d_warp = warp_id * 64;
+    const half* q_head_ptr = q_ptr + static_cast<int64_t>(row) * stride_q_row
+                                   + static_cast<int64_t>(group_id) * stride_q_head
+                                   + d_warp;
+    uint32_t q_frag[8];
     #pragma unroll
-    for (int k = 0; k < 2; ++k) {
-        int i = tid + k * 128;
-        int h = i >> 5;
-        int d = (i & 31) << 3;
-        *reinterpret_cast<uint4*>(&s_q[h][d]) = *reinterpret_cast<const uint4*>(
-            q_ptr + static_cast<int64_t>(row) * stride_q_row + static_cast<int64_t>(h) * stride_q_head + d
-        );
-        *reinterpret_cast<uint4*>(&s_q[8 + h][d]) = make_uint4(0u, 0u, 0u, 0u);
+    for (int kk = 0; kk < 8; ++kk) {
+        q_frag[kk] = *reinterpret_cast<const uint32_t*>(q_head_ptr + kk * 8 + tid_in_g * 2);
     }
 
-    // Zero s_acc[8][256] (8 * 256 / 4 = 512 float4s -> 4 iterations)
-    const float4 zf4 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    // Register-resident PV accumulators: 4 tiles of [16 dims x 8 heads] per warp
+    // Each thread holds 2 dims (d0 = group_id, d1 = group_id+8) x 2 heads (h0 = 2*tid_in_g, h1 = h0+1)
+    float acc[4][4];
     #pragma unroll
-    for (int k = 0; k < 4; ++k) {
-        int i = tid + k * 128;
-        int h = i >> 6;
-        int d = (i & 63) << 2;
-        *reinterpret_cast<float4*>(&s_acc[h][d]) = zf4;
+    for (int c = 0; c < 4; ++c) {
+        acc[c][0] = 0.0f;
+        acc[c][1] = 0.0f;
+        acc[c][2] = 0.0f;
+        acc[c][3] = 0.0f;
     }
 
     if (tid < 8) {
@@ -143,6 +168,9 @@ __global__ void qsa_sparse_paged_sm75_wmma_kernel(
     const bool req_valid = (req_id >= 0) && (req_id < num_requests);
     const int64_t table_row_base = static_cast<int64_t>(req_valid ? req_id : 0) * stride_table_req;
     const int64_t idx_row_base = static_cast<int64_t>(row) * stride_idx_row;
+
+    const int h0 = tid_in_g * 2;
+    const int h1 = h0 + 1;
 
     __syncthreads();
 
@@ -175,35 +203,35 @@ __global__ void qsa_sparse_paged_sm75_wmma_kernel(
         }
         __syncthreads();
 
-        // Load & decode 16 K tokens
+        // 1. Load & decode 16 K tokens into s_kv[16][264]
         load_decode_kv_tile(k_cache_ptr, s_k_off, s_valid, s_kv, tid);
         __syncthreads();
 
-        // QK^T via WMMA (4 warps split D=256 into 64-dim slices)
+        // 2. QK^T via native PTX m16n8k8: C[16 keys, 8 heads] = K[16, 64] x Q^T[64, 8]
         {
-            const int d_warp = warp_id * 64;
-            wmma::fragment<wmma::matrix_a, 16, 16, 16, half, wmma::row_major> a_frag;
-            wmma::fragment<wmma::matrix_b, 16, 16, 16, half, wmma::col_major> b_frag;
-            wmma::fragment<wmma::accumulator, 16, 16, 16, float> qk_frag;
-            wmma::fill_fragment(qk_frag, 0.0f);
+            float c0 = 0.0f, c1 = 0.0f, c2 = 0.0f, c3 = 0.0f;
             #pragma unroll
-            for (int kk = 0; kk < 64; kk += 16) {
-                wmma::load_matrix_sync(a_frag, &s_q[0][d_warp + kk], 264);
-                wmma::load_matrix_sync(b_frag, &s_kv[0][d_warp + kk], 264);
-                wmma::mma_sync(qk_frag, a_frag, b_frag, qk_frag);
+            for (int kk = 0; kk < 8; ++kk) {
+                const int d_col = d_warp + kk * 8 + tid_in_g * 2;
+                uint32_t a0 = *reinterpret_cast<const uint32_t*>(&s_kv[group_id][d_col]);
+                uint32_t a1 = *reinterpret_cast<const uint32_t*>(&s_kv[group_id + 8][d_col]);
+                mma_m16n8k8_f32_f16(c0, c1, c2, c3, a0, a1, q_frag[kk], c0, c1, c2, c3);
             }
-            wmma::store_matrix_sync(&s_tmp[warp_id][0][0], qk_frag, 16, wmma::mem_row_major);
+            s_qk[warp_id][group_id][h0] = c0;
+            s_qk[warp_id][group_id][h1] = c1;
+            s_qk[warp_id][group_id + 8][h0] = c2;
+            s_qk[warp_id][group_id + 8][h1] = c3;
         }
         __syncthreads();
 
-        // Online softmax over 8 heads x 16 keys (128 threads = exact 1:1)
+        // 3. Online softmax (128 threads = 8 heads x 16 keys) using fast exp2f
         {
-            int h = tid >> 4;
-            int j = tid & 15;
-            bool valid = (s_valid[j] != 0);
+            const int h = tid >> 4;
+            const int j = tid & 15;
+            const bool valid = (s_valid[j] != 0);
             float score = -1.0e20f;
             if (valid) {
-                score = (s_tmp[0][h][j] + s_tmp[1][h][j] + s_tmp[2][h][j] + s_tmp[3][h][j]) * eff_qk_scale;
+                score = (s_qk[0][j][h] + s_qk[1][j][h] + s_qk[2][j][h] + s_qk[3][j][h]) * eff_qk_scale_log2e;
             }
             float tmax = score;
             tmax = fmaxf(tmax, __shfl_xor_sync(0xffffffffu, tmax, 8, 16));
@@ -211,10 +239,10 @@ __global__ void qsa_sparse_paged_sm75_wmma_kernel(
             tmax = fmaxf(tmax, __shfl_xor_sync(0xffffffffu, tmax, 2, 16));
             tmax = fmaxf(tmax, __shfl_xor_sync(0xffffffffu, tmax, 1, 16));
 
-            float m_old = s_m[h];
-            float m_new = fmaxf(m_old, tmax);
-            float alpha = expf(m_old - m_new);
-            float p = valid ? expf(score - m_new) : 0.0f;
+            const float m_old = s_m[h];
+            const float m_new = fmaxf(m_old, tmax);
+            const float alpha = exp2f(m_old - m_new);
+            const float p = valid ? exp2f(score - m_new) : 0.0f;
 
             float psum = p;
             psum += __shfl_xor_sync(0xffffffffu, psum, 8, 16);
@@ -228,52 +256,80 @@ __global__ void qsa_sparse_paged_sm75_wmma_kernel(
                 s_alpha[h] = alpha;
             }
             s_p[h][j] = __float2half(p);
-            s_p[h + 8][j] = __float2half(0.0f);
         }
 
-        // Load & decode 16 V tokens into s_kv
+        // 4. Load & decode 16 V tokens into s_kv[16][264]
+        // No barrier needed before overwrite because all warps finished reading K before the previous __syncthreads()!
         load_decode_kv_tile(v_cache_ptr, s_v_off, s_valid, s_kv, tid);
         __syncthreads();
 
-        // PV via WMMA (4 warps own 64 output cols each)
+        // 5. PV via native PTX m16n8k8 directly into register acc[4][4]:
+        //    O^T[64 dims, 8 heads] = V^T[64, 16] x P^T[16, 8]
         {
-            const int d_warp = warp_id * 64;
-            wmma::fragment<wmma::matrix_a, 16, 16, 16, half, wmma::row_major> p_frag;
-            wmma::load_matrix_sync(p_frag, &s_p[0][0], 24);
+            const float a0_scale = s_alpha[h0];
+            const float a1_scale = s_alpha[h1];
+            // B fragment: P^T[k = kj*8 + 2*tid_in_g .. +1, n = group_id] = s_p[group_id][kj*8 + 2*tid_in_g .. +1]
+            const uint32_t p_frag0 = *reinterpret_cast<const uint32_t*>(&s_p[group_id][tid_in_g * 2]);
+            const uint32_t p_frag1 = *reinterpret_cast<const uint32_t*>(&s_p[group_id][8 + tid_in_g * 2]);
+            const int k0 = tid_in_g * 2;
+            const int k1 = k0 + 1;
+            const int k2 = 8 + k0;
+            const int k3 = k2 + 1;
+
             #pragma unroll
             for (int c = 0; c < 4; ++c) {
-                int d = d_warp + c * 16;
-                wmma::fragment<wmma::matrix_b, 16, 16, 16, half, wmma::row_major> v_frag;
-                wmma::fragment<wmma::accumulator, 16, 16, 16, float> pv_frag;
-                wmma::load_matrix_sync(v_frag, &s_kv[0][d], 264);
-                wmma::fill_fragment(pv_frag, 0.0f);
-                wmma::mma_sync(pv_frag, p_frag, v_frag, pv_frag);
-                wmma::store_matrix_sync(&s_tmp[warp_id][0][0], pv_frag, 16, wmma::mem_row_major);
-                __syncwarp();
-                #pragma unroll
-                for (int idx = lane_id; idx < 8 * 16; idx += 32) {
-                    int h = idx >> 4;
-                    int col = idx & 15;
-                    s_acc[h][d + col] = s_acc[h][d + col] * s_alpha[h] + s_tmp[warp_id][h][col];
-                }
-                __syncwarp();
+                acc[c][0] *= a0_scale;
+                acc[c][1] *= a1_scale;
+                acc[c][2] *= a0_scale;
+                acc[c][3] *= a1_scale;
+
+                const int d0 = d_warp + c * 16 + group_id;
+                const int d1 = d0 + 8;
+
+                uint32_t v0_a0 = pack_half2_u32(s_kv[k0][d0], s_kv[k1][d0]);
+                uint32_t v0_a1 = pack_half2_u32(s_kv[k0][d1], s_kv[k1][d1]);
+                mma_m16n8k8_f32_f16(
+                    acc[c][0], acc[c][1], acc[c][2], acc[c][3],
+                    v0_a0, v0_a1, p_frag0,
+                    acc[c][0], acc[c][1], acc[c][2], acc[c][3]
+                );
+
+                uint32_t v1_a0 = pack_half2_u32(s_kv[k2][d0], s_kv[k3][d0]);
+                uint32_t v1_a1 = pack_half2_u32(s_kv[k2][d1], s_kv[k3][d1]);
+                mma_m16n8k8_f32_f16(
+                    acc[c][0], acc[c][1], acc[c][2], acc[c][3],
+                    v1_a0, v1_a1, p_frag1,
+                    acc[c][0], acc[c][1], acc[c][2], acc[c][3]
+                );
             }
         }
         __syncthreads();
     }
 
-    // Epilogue: normalize, scale V, apply sigmoid(output_gate), store half
+    // Epilogue: normalize from registers, apply sigmoid(output_gate), store directly to out_ptr
+    const float inv_l0 = (s_l[h0] > 0.0f) ? (eff_v_scale / s_l[h0]) : 0.0f;
+    const float inv_l1 = (s_l[h1] > 0.0f) ? (eff_v_scale / s_l[h1]) : 0.0f;
+    const int64_t gate_row_base = static_cast<int64_t>(row) * stride_gate_row;
+    const int64_t out_row_base = static_cast<int64_t>(row) * stride_out_row;
+    const half* gate_h0 = output_gate_ptr + gate_row_base + static_cast<int64_t>(h0) * stride_gate_head;
+    const half* gate_h1 = output_gate_ptr + gate_row_base + static_cast<int64_t>(h1) * stride_gate_head;
+    half* out_h0 = out_ptr + out_row_base + static_cast<int64_t>(h0) * stride_out_head;
+    half* out_h1 = out_ptr + out_row_base + static_cast<int64_t>(h1) * stride_out_head;
+
     #pragma unroll
-    for (int i = tid; i < 8 * 256; i += 128) {
-        int h = i >> 8;
-        int d = i & 255;
-        float denom = s_l[h];
-        float val = (denom > 0.0f) ? ((s_acc[h][d] / denom) * eff_v_scale) : 0.0f;
-        float gate = __half2float(
-            output_gate_ptr[static_cast<int64_t>(row) * stride_gate_row + static_cast<int64_t>(h) * stride_gate_head + d]
-        );
-        float gated = val / (1.0f + expf(-gate));
-        out_ptr[static_cast<int64_t>(row) * stride_out_row + static_cast<int64_t>(h) * stride_out_head + d] = __float2half(gated);
+    for (int c = 0; c < 4; ++c) {
+        const int d0 = d_warp + c * 16 + group_id;
+        const int d1 = d0 + 8;
+
+        float g00 = __half2float(gate_h0[d0]);
+        float g01 = __half2float(gate_h1[d0]);
+        float g10 = __half2float(gate_h0[d1]);
+        float g11 = __half2float(gate_h1[d1]);
+
+        out_h0[d0] = __float2half((acc[c][0] * inv_l0) / (1.0f + __expf(-g00)));
+        out_h1[d0] = __float2half((acc[c][1] * inv_l1) / (1.0f + __expf(-g01)));
+        out_h0[d1] = __float2half((acc[c][2] * inv_l0) / (1.0f + __expf(-g10)));
+        out_h1[d1] = __float2half((acc[c][3] * inv_l1) / (1.0f + __expf(-g11)));
     }
 }
 
@@ -319,12 +375,13 @@ torch::Tensor qsa_sparse_paged_attention_sm75(
     const int page_table_width = static_cast<int>(block_table.size(1));
     const int topk = static_cast<int>(logical_indices.size(1)) - 1;
 
-    // _maybe_dequant byte decode produces x * 2^-8; fold 256.0 into scalar scales.
-    const float eff_qk_scale = static_cast<float>(attn_scale * 256.0);
+    // _maybe_dequant byte decode produces x * 2^-8; fold 256.0 and log2(e) into scalar scales.
+    constexpr double kLog2E = 1.44269504088896340736;
+    const float eff_qk_scale_log2e = static_cast<float>(attn_scale * 256.0 * kLog2E);
     const float eff_v_scale = static_cast<float>(v_scale * 256.0);
 
     cudaStream_t stream = c10::cuda::getCurrentCUDAStream(q.get_device()).stream();
-    qsa_sparse_paged_sm75_wmma_kernel<<<num_tokens, 128, 0, stream>>>(
+    qsa_sparse_paged_sm75_mma_kernel<<<num_tokens, 128, 0, stream>>>(
         reinterpret_cast<const half*>(q.data_ptr<at::Half>()),
         k_cache.data_ptr<uint8_t>(),
         v_cache.data_ptr<uint8_t>(),
@@ -350,7 +407,7 @@ torch::Tensor qsa_sparse_paged_attention_sm75(
         page_size,
         page_table_width,
         topk,
-        eff_qk_scale,
+        eff_qk_scale_log2e,
         eff_v_scale
     );
     C10_CUDA_KERNEL_LAUNCH_CHECK();
@@ -361,6 +418,6 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def(
         "qsa_sparse_paged_attention_sm75",
         &qsa_sparse_paged_attention_sm75,
-        "SM75 WMMA QSA sparse paged attention (FP8 uint8 KV cache)"
+        "SM75 PTX m16n8k8 QSA sparse paged attention (FP8 uint8 KV cache)"
     );
 }

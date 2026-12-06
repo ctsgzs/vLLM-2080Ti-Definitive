@@ -1,7 +1,9 @@
 #include <torch/extension.h>
 
 #include <c10/cuda/CUDAStream.h>
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#include <type_traits>
 
 #include <cstdint>
 #include <stdexcept>
@@ -231,6 +233,265 @@ __global__ void gdn_forward_kernel(const scalar_t* __restrict__ q,
   }
 }
 
+// Fast SM75 specialized D=128 FP16 GDN prefill kernel:
+// - Contiguous 8-half-per-lane layout (row = lane*8 + r) -> single LDG.128 (uint4) for q and k!
+// - Full 68-SM occupancy via finer z-grid (COLS=2 or 4, WARPS_PER_BLOCK=2 or 4 -> 128-256 CTAs)
+// - Pointer stepping inside loop (zero 64-bit multiplies per token)
+// - Vectorized output store and fast __expf
+template <int COLS, int WARPS_PER_BLOCK>
+__global__ void gdn_forward_kernel_d128_fp16_fast(
+    const half* __restrict__ q,
+    const half* __restrict__ k,
+    const half* __restrict__ v,
+    const float* __restrict__ gate,
+    const float* __restrict__ beta,
+    const float* __restrict__ initial_state,
+    half* __restrict__ output,
+    float* __restrict__ final_state,
+    int batch,
+    int tokens,
+    int q_heads,
+    int v_heads,
+    int64_t q_stride_b,
+    int64_t q_stride_t,
+    int64_t q_stride_h,
+    int64_t k_stride_b,
+    int64_t k_stride_t,
+    int64_t k_stride_h,
+    int64_t v_stride_b,
+    int64_t v_stride_t,
+    int64_t v_stride_h,
+    int64_t gate_stride_b,
+    int64_t gate_stride_t,
+    int64_t gate_stride_h,
+    int64_t beta_stride_b,
+    int64_t beta_stride_t,
+    int64_t beta_stride_h,
+    int64_t state_stride_b,
+    int64_t state_stride_h,
+    int64_t state_stride_row,
+    int64_t state_stride_col,
+    float scale,
+    const int32_t* cu_seqlens,
+    int input_batch) {
+  constexpr int D = 128;
+  constexpr int WIDTH = 16;
+  constexpr int subgroups_per_warp = 2;
+  constexpr int rows_per_lane = 8;
+
+  const int hv = blockIdx.x;
+  const int b = blockIdx.y;
+  const int seq_start = cu_seqlens == nullptr ? 0 : cu_seqlens[b];
+  const int seq_end = cu_seqlens == nullptr ? tokens : cu_seqlens[b + 1];
+  const int seq_tokens = seq_end - seq_start;
+  const int subgroup = threadIdx.x >> 4;   // 0 or 1
+  const int lane = threadIdx.x & 15;       // 0..15
+  const int group_base =
+      (blockIdx.z * WARPS_PER_BLOCK + threadIdx.y) * subgroups_per_warp + subgroup;
+  const int col_base = group_base * COLS;
+  const int hq = hv / (v_heads / q_heads);
+  const int row_base = lane * rows_per_lane;  // contiguous 8 elements!
+
+  float state_shard[COLS][rows_per_lane];
+  const int64_t st_base =
+      static_cast<int64_t>(b) * state_stride_b +
+      static_cast<int64_t>(hv) * state_stride_h;
+
+  if (initial_state != nullptr) {
+#pragma unroll
+    for (int c = 0; c < COLS; ++c) {
+      const float* st_row_ptr =
+          initial_state + st_base + static_cast<int64_t>(col_base + c) * state_stride_row;
+      if (state_stride_col == 1) {
+        const float4 s0 = *reinterpret_cast<const float4*>(st_row_ptr + row_base);
+        const float4 s1 = *reinterpret_cast<const float4*>(st_row_ptr + row_base + 4);
+        state_shard[c][0] = s0.x; state_shard[c][1] = s0.y;
+        state_shard[c][2] = s0.z; state_shard[c][3] = s0.w;
+        state_shard[c][4] = s1.x; state_shard[c][5] = s1.y;
+        state_shard[c][6] = s1.z; state_shard[c][7] = s1.w;
+      } else {
+#pragma unroll
+        for (int r = 0; r < rows_per_lane; ++r) {
+          state_shard[c][r] = st_row_ptr[static_cast<int64_t>(row_base + r) * state_stride_col];
+        }
+      }
+    }
+  } else {
+#pragma unroll
+    for (int c = 0; c < COLS; ++c) {
+#pragma unroll
+      for (int r = 0; r < rows_per_lane; ++r) {
+        state_shard[c][r] = 0.0F;
+      }
+    }
+  }
+
+  const int in_b = (input_batch == 1 ? 0 : b);
+  const half* q_ptr = q + static_cast<int64_t>(in_b) * q_stride_b +
+                      static_cast<int64_t>(seq_start) * q_stride_t +
+                      static_cast<int64_t>(hq) * q_stride_h + row_base;
+  const half* k_ptr = k + static_cast<int64_t>(in_b) * k_stride_b +
+                      static_cast<int64_t>(seq_start) * k_stride_t +
+                      static_cast<int64_t>(hq) * k_stride_h + row_base;
+  const half* v_ptr = v + static_cast<int64_t>(in_b) * v_stride_b +
+                      static_cast<int64_t>(seq_start) * v_stride_t +
+                      static_cast<int64_t>(hv) * v_stride_h + col_base;
+  const float* gate_ptr = gate + static_cast<int64_t>(in_b) * gate_stride_b +
+                          static_cast<int64_t>(seq_start) * gate_stride_t +
+                          static_cast<int64_t>(hv) * gate_stride_h;
+  const float* beta_ptr = beta + static_cast<int64_t>(in_b) * beta_stride_b +
+                          static_cast<int64_t>(seq_start) * beta_stride_t +
+                          static_cast<int64_t>(hv) * beta_stride_h;
+  const int64_t out_t_stride = static_cast<int64_t>(v_heads) * D;
+  half* out_ptr = output +
+                  (static_cast<int64_t>(input_batch == 1 ? seq_start : b * tokens) * v_heads + hv) * D +
+                  col_base;
+
+  for (int t = 0; t < seq_tokens; ++t) {
+    float gate_value = 0.0F;
+    float beta_value = 0.0F;
+    if (threadIdx.x == 0) {
+      gate_value = __expf(*gate_ptr);
+      beta_value = *beta_ptr;
+    }
+    gate_value = __shfl_sync(0xffffffffU, gate_value, 0);
+    beta_value = __shfl_sync(0xffffffffU, beta_value, 0);
+
+    // Vectorized 128-bit loads for 8 contiguous halves of q and k
+    const uint4 q_raw = *reinterpret_cast<const uint4*>(q_ptr);
+    const uint4 k_raw = *reinterpret_cast<const uint4*>(k_ptr);
+    const half2* q_h2 = reinterpret_cast<const half2*>(&q_raw);
+    const half2* k_h2 = reinterpret_cast<const half2*>(&k_raw);
+
+    float q_reg[8];
+    float k_reg[8];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      const float2 qf = __half22float2(q_h2[i]);
+      const float2 kf = __half22float2(k_h2[i]);
+      q_reg[2 * i] = qf.x;
+      q_reg[2 * i + 1] = qf.y;
+      k_reg[2 * i] = kf.x;
+      k_reg[2 * i + 1] = kf.y;
+    }
+
+    float kv_partial[COLS];
+#pragma unroll
+    for (int c = 0; c < COLS; ++c) {
+      float acc = state_shard[c][0] * k_reg[0];
+      acc = fmaf(state_shard[c][1], k_reg[1], acc);
+      acc = fmaf(state_shard[c][2], k_reg[2], acc);
+      acc = fmaf(state_shard[c][3], k_reg[3], acc);
+      acc = fmaf(state_shard[c][4], k_reg[4], acc);
+      acc = fmaf(state_shard[c][5], k_reg[5], acc);
+      acc = fmaf(state_shard[c][6], k_reg[6], acc);
+      acc = fmaf(state_shard[c][7], k_reg[7], acc);
+      kv_partial[c] = acc;
+    }
+
+    // Load COLS values of v on lane 0
+    float v_vals[COLS];
+    if (lane == 0) {
+      if constexpr (COLS == 4) {
+        const uint2 v_raw = *reinterpret_cast<const uint2*>(v_ptr);
+        const half2* vh2 = reinterpret_cast<const half2*>(&v_raw);
+        float2 vf0 = __half22float2(vh2[0]);
+        float2 vf1 = __half22float2(vh2[1]);
+        v_vals[0] = vf0.x; v_vals[1] = vf0.y;
+        v_vals[2] = vf1.x; v_vals[3] = vf1.y;
+      } else if constexpr (COLS == 2) {
+        const half2 vh2 = *reinterpret_cast<const half2*>(v_ptr);
+        float2 vf = __half22float2(vh2);
+        v_vals[0] = vf.x; v_vals[1] = vf.y;
+      } else {
+#pragma unroll
+        for (int c = 0; c < COLS; ++c) {
+          v_vals[c] = __half2float(v_ptr[c]);
+        }
+      }
+    }
+
+    float delta[COLS];
+#pragma unroll
+    for (int c = 0; c < COLS; ++c) {
+      const float kv_col = subgroup_sum_lane0(kv_partial[c], WIDTH);
+      float dv = (lane == 0) ? ((v_vals[c] - gate_value * kv_col) * beta_value) : 0.0F;
+      delta[c] = subgroup_broadcast_lane0(dv, WIDTH);
+    }
+
+    float attn_partial[COLS];
+#pragma unroll
+    for (int c = 0; c < COLS; ++c) {
+      float dc = delta[c];
+      float s0 = fmaf(k_reg[0], dc, gate_value * state_shard[c][0]);
+      float s1 = fmaf(k_reg[1], dc, gate_value * state_shard[c][1]);
+      float s2 = fmaf(k_reg[2], dc, gate_value * state_shard[c][2]);
+      float s3 = fmaf(k_reg[3], dc, gate_value * state_shard[c][3]);
+      float s4 = fmaf(k_reg[4], dc, gate_value * state_shard[c][4]);
+      float s5 = fmaf(k_reg[5], dc, gate_value * state_shard[c][5]);
+      float s6 = fmaf(k_reg[6], dc, gate_value * state_shard[c][6]);
+      float s7 = fmaf(k_reg[7], dc, gate_value * state_shard[c][7]);
+      state_shard[c][0] = s0; state_shard[c][1] = s1;
+      state_shard[c][2] = s2; state_shard[c][3] = s3;
+      state_shard[c][4] = s4; state_shard[c][5] = s5;
+      state_shard[c][6] = s6; state_shard[c][7] = s7;
+      float o = s0 * q_reg[0];
+      o = fmaf(s1, q_reg[1], o);
+      o = fmaf(s2, q_reg[2], o);
+      o = fmaf(s3, q_reg[3], o);
+      o = fmaf(s4, q_reg[4], o);
+      o = fmaf(s5, q_reg[5], o);
+      o = fmaf(s6, q_reg[6], o);
+      o = fmaf(s7, q_reg[7], o);
+      attn_partial[c] = subgroup_sum_lane0(o, WIDTH);
+    }
+
+    if (lane == 0) {
+      if constexpr (COLS == 4) {
+        half2 o0 = __float22half2_rn(make_float2(attn_partial[0] * scale, attn_partial[1] * scale));
+        half2 o1 = __float22half2_rn(make_float2(attn_partial[2] * scale, attn_partial[3] * scale));
+        uint2 packed;
+        packed.x = *reinterpret_cast<uint32_t*>(&o0);
+        packed.y = *reinterpret_cast<uint32_t*>(&o1);
+        *reinterpret_cast<uint2*>(out_ptr) = packed;
+      } else if constexpr (COLS == 2) {
+        half2 o0 = __float22half2_rn(make_float2(attn_partial[0] * scale, attn_partial[1] * scale));
+        *reinterpret_cast<half2*>(out_ptr) = o0;
+      } else {
+#pragma unroll
+        for (int c = 0; c < COLS; ++c) {
+          out_ptr[c] = __float2half(attn_partial[c] * scale);
+        }
+      }
+    }
+
+    q_ptr += q_stride_t;
+    k_ptr += k_stride_t;
+    v_ptr += v_stride_t;
+    gate_ptr += gate_stride_t;
+    beta_ptr += beta_stride_t;
+    out_ptr += out_t_stride;
+  }
+
+#pragma unroll
+  for (int c = 0; c < COLS; ++c) {
+    float* st_row_ptr =
+        final_state + st_base + static_cast<int64_t>(col_base + c) * state_stride_row;
+    if (state_stride_col == 1) {
+      *reinterpret_cast<float4*>(st_row_ptr + row_base) =
+          make_float4(state_shard[c][0], state_shard[c][1], state_shard[c][2], state_shard[c][3]);
+      *reinterpret_cast<float4*>(st_row_ptr + row_base + 4) =
+          make_float4(state_shard[c][4], state_shard[c][5], state_shard[c][6], state_shard[c][7]);
+    } else {
+#pragma unroll
+      for (int r = 0; r < rows_per_lane; ++r) {
+        st_row_ptr[static_cast<int64_t>(row_base + r) * state_stride_col] = state_shard[c][r];
+      }
+    }
+  }
+}
+
+
 template <typename scalar_t, typename gate_t, typename state_t, int D>
 void launch_gdn_forward(const scalar_t* q,
                         const scalar_t* k,
@@ -254,6 +515,62 @@ void launch_gdn_forward(const scalar_t* q,
                         cudaStream_t stream,
                         const int32_t* cu_seqlens = nullptr,
                         int input_batch = -1) {
+  if constexpr (D == 128 &&
+                std::is_same_v<scalar_t, at::Half> &&
+                std::is_same_v<gate_t, float> &&
+                std::is_same_v<state_t, float>) {
+    const bool aligned_16b =
+        q_tensor.stride(3) == 1 && k_tensor.stride(3) == 1 && v_tensor.stride(3) == 1 &&
+        ((reinterpret_cast<uintptr_t>(q) & 15) == 0) &&
+        ((reinterpret_cast<uintptr_t>(k) & 15) == 0) &&
+        ((q_tensor.stride(1) & 7) == 0) && ((q_tensor.stride(2) & 7) == 0) &&
+        ((k_tensor.stride(1) & 7) == 0) && ((k_tensor.stride(2) & 7) == 0);
+    if (aligned_16b) {
+      constexpr int fast_cols = 1;
+      constexpr int fast_warps = 4;
+      const int fast_groups = D / fast_cols;
+      const int fast_z = (fast_groups + fast_warps * 2 - 1) / (fast_warps * 2);
+      const dim3 fast_block(32, fast_warps);
+      const dim3 fast_grid(v_heads, batch, fast_z);
+      gdn_forward_kernel_d128_fp16_fast<fast_cols, fast_warps>
+          <<<fast_grid, fast_block, 0, stream>>>(
+              reinterpret_cast<const half*>(q),
+              reinterpret_cast<const half*>(k),
+              reinterpret_cast<const half*>(v),
+              gate,
+              beta,
+              initial_state,
+              reinterpret_cast<half*>(output),
+              final_state,
+              batch,
+              tokens,
+              q_heads,
+              v_heads,
+              q_tensor.stride(0),
+              q_tensor.stride(1),
+              q_tensor.stride(2),
+              k_tensor.stride(0),
+              k_tensor.stride(1),
+              k_tensor.stride(2),
+              v_tensor.stride(0),
+              v_tensor.stride(1),
+              v_tensor.stride(2),
+              gate_tensor.stride(0),
+              gate_tensor.stride(1),
+              gate_tensor.stride(2),
+              beta_tensor.stride(0),
+              beta_tensor.stride(1),
+              beta_tensor.stride(2),
+              final_state_tensor.stride(0),
+              final_state_tensor.stride(1),
+              final_state_tensor.stride(2),
+              final_state_tensor.stride(3),
+              scale,
+              cu_seqlens,
+              input_batch < 0 ? batch : input_batch);
+      return;
+    }
+  }
   constexpr int cols = D == 128 ? 4 : 1;
   constexpr int width = D == 128 ? 16 : 32;
   constexpr int groups_per_warp = 32 / width;
