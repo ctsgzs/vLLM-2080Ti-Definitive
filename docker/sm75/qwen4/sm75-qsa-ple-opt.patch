@@ -1,4 +1,3 @@
-diff -ruN a/vllm/model_executor/models/config.py b/vllm/model_executor/models/config.py
 --- a/vllm/model_executor/models/config.py	2026-12-06 12:40:38.866045369 +0800
 +++ b/vllm/model_executor/models/config.py	2026-12-06 12:40:38.866644369 +0800
 @@ -1416,7 +1416,7 @@
@@ -10,9 +9,8 @@ diff -ruN a/vllm/model_executor/models/config.py b/vllm/model_executor/models/co
                      or supports_qwen4_autoround
                  )
                  and parallel_config.pipeline_parallel_size == 1
-Binary files a/vllm/model_executor/models/__pycache__/config.cpython-314.pyc and b/vllm/model_executor/models/__pycache__/config.cpython-314.pyc differ
-Binary files a/vllm/model_executor/warmup/__pycache__/qwen4_exp_qsa_warmup.cpython-314.pyc and b/vllm/model_executor/warmup/__pycache__/qwen4_exp_qsa_warmup.cpython-314.pyc differ
-diff -ruN a/vllm/models/qwen4_exp/nvidia/ngram_embedding.py b/vllm/models/qwen4_exp/nvidia/ngram_embedding.py
+Binary files base_v034/vllm/model_executor/models/__pycache__/config.cpython-314.pyc and patched_clean/vllm/model_executor/models/__pycache__/config.cpython-314.pyc differ
+Binary files base_v034/vllm/model_executor/warmup/__pycache__/qwen4_exp_qsa_warmup.cpython-314.pyc and patched_clean/vllm/model_executor/warmup/__pycache__/qwen4_exp_qsa_warmup.cpython-314.pyc differ
 --- a/vllm/models/qwen4_exp/nvidia/ngram_embedding.py	2026-12-05 01:19:14.000000000 +0800
 +++ b/vllm/models/qwen4_exp/nvidia/ngram_embedding.py	2026-12-06 13:43:08.099099972 +0800
 @@ -3,6 +3,10 @@
@@ -375,12 +373,113 @@ diff -ruN a/vllm/models/qwen4_exp/nvidia/ngram_embedding.py b/vllm/models/qwen4_
          weight, *scale = (
              staging[:num_tokens] for staging, _, _ in self._planes.values()
          )
-Binary files a/vllm/models/qwen4_exp/nvidia/ops/__pycache__/qsa.cpython-314.pyc and b/vllm/models/qwen4_exp/nvidia/ops/__pycache__/qsa.cpython-314.pyc differ
-Binary files a/vllm/models/qwen4_exp/nvidia/ops/__pycache__/qsa_indexer.cpython-314.pyc and b/vllm/models/qwen4_exp/nvidia/ops/__pycache__/qsa_indexer.cpython-314.pyc differ
-diff -ruN a/vllm/models/qwen4_exp/nvidia/ops/qsa_indexer.py b/vllm/models/qwen4_exp/nvidia/ops/qsa_indexer.py
+Binary files base_v034/vllm/models/qwen4_exp/nvidia/ops/__pycache__/qsa.cpython-314.pyc and patched_clean/vllm/models/qwen4_exp/nvidia/ops/__pycache__/qsa.cpython-314.pyc differ
+Binary files base_v034/vllm/models/qwen4_exp/nvidia/ops/__pycache__/qsa_indexer.cpython-314.pyc and patched_clean/vllm/models/qwen4_exp/nvidia/ops/__pycache__/qsa_indexer.cpython-314.pyc differ
 --- a/vllm/models/qwen4_exp/nvidia/ops/qsa_indexer.py	2026-12-06 12:39:19.700012171 +0800
-+++ b/vllm/models/qwen4_exp/nvidia/ops/qsa_indexer.py	2026-12-06 12:40:38.868385768 +0800
-@@ -633,6 +633,154 @@
++++ b/vllm/models/qwen4_exp/nvidia/ops/qsa_indexer.py	2026-12-06 14:43:27.303546389 +0800
+@@ -12,6 +12,11 @@
+ from vllm.triton_utils import tl, triton
+ from vllm.utils.math_utils import round_up
+ 
++try:
++    import _qsa_sm75_sparse
++except ImportError:
++    _qsa_sm75_sparse = None
++
+ _TOPK_WORKSPACE_BYTES = 1024 * 1024
+ _DECODE_BLOCK_N = 64
+ 
+@@ -592,34 +597,61 @@
+ 
+     columns = page_table.shape[1] * k_cache.shape[1]
+     logits = torch.empty((q.shape[0], columns), dtype=torch.float32, device=q.device)
+-    tiles_per_program = _decode_tiles_per_program(num_requests, columns)
+-    block_n, num_warps = _decode_kernel_launch(
+-        k_cache.dtype, q.shape[1], q.shape[2], decode_query_len, tune_sm75
+-    )
+-    grid = (
+-        num_requests,
+-        triton.cdiv(columns, block_n * tiles_per_program),
+-    )
+-    _qsa_mqa_paged_uniform_kernel[grid](
+-        q,
+-        k_cache,
+-        page_table,
+-        visible_blocks,
+-        logits,
+-        *q.stride()[:-1],
+-        *k_cache.stride()[:2],
+-        *page_table.stride()[:-1],
+-        *logits.stride()[:-1],
+-        PAGE_SIZE=k_cache.shape[1],
+-        PAGE_TABLE_WIDTH=page_table.shape[1],
+-        NUM_HEADS=q.shape[1],
+-        HEAD_DIM=q.shape[2],
+-        DECODE_QUERY_LEN=decode_query_len,
+-        BLOCK_N=block_n,
+-        TILES_PER_PROG=tiles_per_program,
+-        STAGES=2,
+-        num_warps=num_warps,
+-    )
++    if (
++        tune_sm75
++        and _qsa_sm75_sparse is not None
++        and q.dtype == torch.float16
++        and k_cache.dtype == torch.float16
++        and q.shape[1:] == (4, 128)
++        and 1 <= decode_query_len <= 8
++        and k_cache.shape[2] == 1
++        and k_cache.shape[3] == 128
++        and q.stride(2) == 1
++        and k_cache.stride(3) == 1
++        and logits.stride(1) == 1
++        and (q.stride(0) & 7) == 0
++        and (q.stride(1) & 7) == 0
++        and (k_cache.stride(0) & 7) == 0
++        and (k_cache.stride(1) & 7) == 0
++        and current_platform.get_device_capability() == (7, 5)
++    ):
++        _qsa_sm75_sparse.qsa_indexer_decode_sm75(
++            q,
++            k_cache,
++            page_table,
++            visible_blocks,
++            logits,
++            decode_query_len,
++        )
++    else:
++        tiles_per_program = _decode_tiles_per_program(num_requests, columns)
++        block_n, num_warps = _decode_kernel_launch(
++            k_cache.dtype, q.shape[1], q.shape[2], decode_query_len, tune_sm75
++        )
++        grid = (
++            num_requests,
++            triton.cdiv(columns, block_n * tiles_per_program),
++        )
++        _qsa_mqa_paged_uniform_kernel[grid](
++            q,
++            k_cache,
++            page_table,
++            visible_blocks,
++            logits,
++            *q.stride()[:-1],
++            *k_cache.stride()[:2],
++            *page_table.stride()[:-1],
++            *logits.stride()[:-1],
++            PAGE_SIZE=k_cache.shape[1],
++            PAGE_TABLE_WIDTH=page_table.shape[1],
++            NUM_HEADS=q.shape[1],
++            HEAD_DIM=q.shape[2],
++            DECODE_QUERY_LEN=decode_query_len,
++            BLOCK_N=block_n,
++            TILES_PER_PROG=tiles_per_program,
++            STAGES=2,
++            num_warps=num_warps,
++        )
+     _topk(
+         logits,
+         visible_blocks,
+@@ -633,6 +665,154 @@
          all_indices.copy_(dcp.all_gather(block_indices, dim=0))
  
  
@@ -535,7 +634,7 @@ diff -ruN a/vllm/models/qwen4_exp/nvidia/ops/qsa_indexer.py b/vllm/models/qwen4_
  def qsa_select_paged_prefill(
      q: torch.Tensor,
      k_cache: torch.Tensor,
-@@ -667,6 +815,25 @@
+@@ -667,6 +847,25 @@
      assert token_topk % compress_ratio == 0
      assert block_indices.shape == (q.shape[0], token_topk // compress_ratio)
      assert q.dtype == k_cache.dtype, "Q and the compressed K cache must match"
@@ -561,9 +660,8 @@ diff -ruN a/vllm/models/qwen4_exp/nvidia/ops/qsa_indexer.py b/vllm/models/qwen4_
      rows = q.shape[0]
      # No row scores beyond cdiv(max_seq_len, compress_ratio) compressed
      # columns. Round up to 64 to keep the logits row stride
-diff -ruN a/vllm/models/qwen4_exp/nvidia/ops/qsa.py b/vllm/models/qwen4_exp/nvidia/ops/qsa.py
 --- a/vllm/models/qwen4_exp/nvidia/ops/qsa.py	2026-12-05 01:19:14.000000000 +0800
-+++ b/vllm/models/qwen4_exp/nvidia/ops/qsa.py	2026-12-06 12:40:38.868104568 +0800
++++ b/vllm/models/qwen4_exp/nvidia/ops/qsa.py	2026-12-06 14:43:27.302213590 +0800
 @@ -15,6 +15,11 @@
  from vllm.platforms import current_platform
  from vllm.triton_utils import HAS_TRITON, tl, triton
@@ -930,7 +1028,49 @@ diff -ruN a/vllm/models/qwen4_exp/nvidia/ops/qsa.py b/vllm/models/qwen4_exp/nvid
  def qsa_sparse_paged_attention(
      q: torch.Tensor,
      k_cache: torch.Tensor,
-@@ -1185,6 +1537,7 @@
+@@ -770,6 +1122,41 @@
+             )
+         return out
+ 
++    if (
++        not use_prefill_config
++        and not return_lse
++        and _qsa_sm75_sparse is not None
++        and _is_sm75()
++        and q.dtype == torch.float16
++        and k_cache.dtype == torch.uint8
++        and v_cache.dtype == torch.uint8
++        and q.shape[1] == 8
++        and q.shape[2] == 256
++        and k_cache.shape[2] == 1
++        and (q.stride(0) & 7) == 0
++        and (q.stride(1) & 7) == 0
++        and (out.stride(0) & 7) == 0
++        and (out.stride(1) & 7) == 0
++        and (output_gate_view.stride(0) & 7) == 0
++        and (output_gate_view.stride(1) & 7) == 0
++        and (k_cache.stride(0) & 15) == 0
++        and (k_cache.stride(1) & 15) == 0
++        and (v_cache.stride(0) & 15) == 0
++        and (v_cache.stride(1) & 15) == 0
++    ):
++        return _qsa_sm75_sparse.qsa_sparse_paged_attention_decode_sm75(
++            q,
++            k_cache,
++            v_cache,
++            logical_indices,
++            block_table,
++            token_to_req,
++            output_gate_view,
++            out,
++            float(softmax_scale / 256.0),
++            float(output_scale / 256.0),
++        )
++
+     group_size = q.shape[1] // k_cache.shape[2]
+     block_m = triton.next_power_of_2(group_size)
+     selection_width = logical_indices.shape[1] - 1  # trailing column is the count
+@@ -1185,6 +1572,7 @@
  __all__ = [
      "qsa_compress_groups_with_ratio",
      "qsa_sparse_paged_attention",
@@ -938,10 +1078,9 @@ diff -ruN a/vllm/models/qwen4_exp/nvidia/ops/qsa.py b/vllm/models/qwen4_exp/nvid
      "qsa_store_cache_rows",
      "warmup_qsa_sparse_paged_attention",
  ]
-Binary files a/vllm/models/qwen4_exp/nvidia/__pycache__/ngram_embedding.cpython-314.pyc and b/vllm/models/qwen4_exp/nvidia/__pycache__/ngram_embedding.cpython-314.pyc differ
-Binary files a/vllm/models/qwen4_exp/nvidia/__pycache__/qsa.cpython-314.pyc and b/vllm/models/qwen4_exp/nvidia/__pycache__/qsa.cpython-314.pyc differ
-Binary files a/vllm/models/qwen4_exp/nvidia/__pycache__/qsa_indexer.cpython-314.pyc and b/vllm/models/qwen4_exp/nvidia/__pycache__/qsa_indexer.cpython-314.pyc differ
-diff -ruN a/vllm/models/qwen4_exp/nvidia/qsa.py b/vllm/models/qwen4_exp/nvidia/qsa.py
+Binary files base_v034/vllm/models/qwen4_exp/nvidia/__pycache__/ngram_embedding.cpython-314.pyc and patched_clean/vllm/models/qwen4_exp/nvidia/__pycache__/ngram_embedding.cpython-314.pyc differ
+Binary files base_v034/vllm/models/qwen4_exp/nvidia/__pycache__/qsa.cpython-314.pyc and patched_clean/vllm/models/qwen4_exp/nvidia/__pycache__/qsa.cpython-314.pyc differ
+Binary files base_v034/vllm/models/qwen4_exp/nvidia/__pycache__/qsa_indexer.cpython-314.pyc and patched_clean/vllm/models/qwen4_exp/nvidia/__pycache__/qsa_indexer.cpython-314.pyc differ
 --- a/vllm/models/qwen4_exp/nvidia/qsa.py	2026-12-05 01:19:14.000000000 +0800
 +++ b/vllm/models/qwen4_exp/nvidia/qsa.py	2026-12-06 12:40:38.867374369 +0800
 @@ -279,7 +279,10 @@
@@ -987,3 +1126,137 @@ diff -ruN a/vllm/models/qwen4_exp/nvidia/qsa.py b/vllm/models/qwen4_exp/nvidia/q
          qsa_sparse_paged_attention(
              query[:num_tokens],
              key_cache,
+--- a/vllm/v1/attention/ops/triton_attention_helpers.py	2026-12-06 14:43:27.300561191 +0800
++++ b/vllm/v1/attention/ops/triton_attention_helpers.py	2026-12-06 14:43:27.300791591 +0800
+@@ -166,6 +166,7 @@
+     MAX_MM_RANGES: tl.constexpr = 0,
+     mm_prefix_range_ptr=None,
+     seq_idx=0,
++    sw_tile_base=0,
+ ):
+     """Compute the tile-loop bounds ``(loop_lo, loop_hi)`` and the
+     derived ``max_seq_prefix_len`` used for per-tile masking.
+@@ -273,8 +274,8 @@
+         tile_end = tl.minimum((last_allowed_key // TILE_SIZE) + 1, num_tiles)
+ 
+     if IS_3D:
+-        loop_lo = max(segm_idx_or_0 * tiles_per_segment_or_0, tile_start)
+-        loop_hi = min((segm_idx_or_0 + 1) * tiles_per_segment_or_0, tile_end)
++        loop_lo = max(sw_tile_base + segm_idx_or_0 * tiles_per_segment_or_0, tile_start)
++        loop_hi = min(sw_tile_base + (segm_idx_or_0 + 1) * tiles_per_segment_or_0, tile_end)
+     else:
+         loop_lo = tile_start
+         loop_hi = tile_end
+--- a/vllm/v1/attention/ops/triton_unified_attention.py	2026-12-06 14:43:27.300682991 +0800
++++ b/vllm/v1/attention/ops/triton_unified_attention.py	2026-12-06 14:43:27.301367190 +0800
+@@ -435,11 +435,31 @@
+     if q_block_local_idx * BLOCK_Q >= cur_batch_query_len:
+         return
+ 
+-    if IS_3D:
++    USE_SW_SPLITK: tl.constexpr = (
++        IS_3D
++        and (SLIDING_WINDOW > 0)
++        and USE_CAUSAL
++        and (not USE_MM_PREFIX)
++        and (not USE_R_SWA)
++        and (not USE_PER_SEQ_CAUSAL)
++        and (CHUNK_LOOKBACK <= -1)
++    )
++    if USE_SW_SPLITK:
++        sw_first_key = tl.maximum(
++            0, (seq_len - cur_batch_query_len) - SLIDING_WINDOW + 1
++        )
++        sw_tile_base = sw_first_key // TILE_SIZE
++        sw_num_tiles = cdiv_fn(seq_len, TILE_SIZE) - sw_tile_base
++        tiles_per_segment = cdiv_fn(sw_num_tiles, NUM_SEGMENTS_PER_SEQ)
++        if segm_idx * tiles_per_segment >= sw_num_tiles:
++            return
++    elif IS_3D:
++        sw_tile_base = 0
+         tiles_per_segment = cdiv_fn(seq_len, NUM_SEGMENTS_PER_SEQ * TILE_SIZE)
+         if segm_idx * tiles_per_segment * TILE_SIZE >= seq_len:
+             return
+     else:
++        sw_tile_base = 0
+         tiles_per_segment = 0
+ 
+     # Number of valid query rows in this block (used by TD descriptor
+@@ -535,6 +555,7 @@
+         MAX_MM_RANGES,
+         mm_prefix_range_ptr,
+         seq_idx,
++        sw_tile_base,
+     )
+ 
+     # iterate through tiles (now limited to the sliding window range)
+@@ -831,6 +852,8 @@
+     BLOCK_Q: tl.constexpr,  # int
+     NUM_SEGMENTS_PER_SEQ: tl.constexpr,  # int
+     USE_FP8: tl.constexpr,  # bool
++    SLIDING_WINDOW: tl.constexpr = 0,
++    USE_SW_SPLITK: tl.constexpr = False,
+     FP8_MIN: tl.constexpr = float8_info.min,
+     FP8_MAX: tl.constexpr = float8_info.max,
+ ):
+@@ -852,10 +875,19 @@
+ 
+     # number of segments for this particular sequence
+     num_segments = NUM_SEGMENTS_PER_SEQ
+-    tiles_per_segment = cdiv_fn(seq_len, num_segments * TILE_SIZE)
+-
+-    # create masks for subsequent loads
+-    act_num_segments = cdiv_fn(seq_len, tiles_per_segment * TILE_SIZE)
++    if USE_SW_SPLITK:
++        cur_start = tl.load(query_start_len_ptr + seq_idx)
++        cur_stop = tl.load(query_start_len_ptr + seq_idx + 1)
++        sw_first_key = tl.maximum(
++            0, (seq_len - (cur_stop - cur_start)) - SLIDING_WINDOW + 1
++        )
++        sw_tile_base = sw_first_key // TILE_SIZE
++        sw_num_tiles = cdiv_fn(seq_len, TILE_SIZE) - sw_tile_base
++        tiles_per_segment = cdiv_fn(sw_num_tiles, num_segments)
++        act_num_segments = cdiv_fn(sw_num_tiles, tiles_per_segment)
++    else:
++        tiles_per_segment = cdiv_fn(seq_len, num_segments * TILE_SIZE)
++        act_num_segments = cdiv_fn(seq_len, tiles_per_segment * TILE_SIZE)
+     segm_mask = tl.arange(0, NUM_SEGMENTS_PER_SEQ) < tl.full(
+         [NUM_SEGMENTS_PER_SEQ], act_num_segments, dtype=tl.int32
+     )
+@@ -1241,6 +1273,22 @@
+         logger.debug_once("Split-K scratch rows < query tokens; using 2D.")
+         use_3d = False
+ 
++    # SM75 (Turing) 3D split-KV decode launch tuning: 2 warps / 1 stage cuts
++    # register pressure and raises occupancy for head_size=128 FP16 SWA drafts.
++    if (
++        use_3d
++        and launch_num_warps is None
++        and head_size_padded == 128
++        and TILE_SIZE_DECODE == 16
++        and q.element_size() == 2
++        and not use_td
++        and not is_batch_invariant
++        and current_platform.is_cuda()
++        and current_platform.is_device_capability(75)
++    ):
++        launch_num_warps = 2
++        launch_num_stages = 1
++
+     # RDNA launch tuning, after vLLM's 2D/3D choice (it keeps vLLM's split-KV
+     # threshold). Only launch parameters change; sliding window, sinks, softcap and
+     # ALiBi are applied per element inside each tile. Batch-invariant mode keeps the
+@@ -1491,4 +1539,13 @@
+             BLOCK_Q=BLOCK_Q,
+             NUM_SEGMENTS_PER_SEQ=num_par_softmax_segments,
+             USE_FP8=output_scale is not None,
++            SLIDING_WINDOW=(1 + window_size[0]),
++            USE_SW_SPLITK=(
++                (1 + window_size[0]) > 0
++                and use_causal
++                and (not use_mm_prefix)
++                and (not use_rswa)
++                and (not use_per_seq_causal)
++                and (chunk_lookback <= -1)
++            ),
+         )
