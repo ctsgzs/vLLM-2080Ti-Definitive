@@ -14,16 +14,73 @@ Binary files a/vllm/model_executor/models/__pycache__/config.cpython-314.pyc and
 Binary files a/vllm/model_executor/warmup/__pycache__/qwen4_exp_qsa_warmup.cpython-314.pyc and b/vllm/model_executor/warmup/__pycache__/qwen4_exp_qsa_warmup.cpython-314.pyc differ
 diff -ruN a/vllm/models/qwen4_exp/nvidia/ngram_embedding.py b/vllm/models/qwen4_exp/nvidia/ngram_embedding.py
 --- a/vllm/models/qwen4_exp/nvidia/ngram_embedding.py	2026-12-05 01:19:14.000000000 +0800
-+++ b/vllm/models/qwen4_exp/nvidia/ngram_embedding.py	2026-12-06 12:40:38.866827569 +0800
-@@ -3,6 +3,7 @@
++++ b/vllm/models/qwen4_exp/nvidia/ngram_embedding.py	2026-12-06 13:43:08.099099972 +0800
+@@ -3,6 +3,10 @@
  """Qwen4Exp n-gram embeddings with device, pinned-host and disk storage."""
  
  import mmap
++import struct
++import threading
++import warnings
 +from concurrent.futures import ThreadPoolExecutor
  import os
  from collections.abc import Iterable
  
-@@ -125,6 +126,13 @@
+@@ -62,6 +66,53 @@
+     return "", 0
+ 
+ 
++
++_PLE_NF4G32_MAGIC = b"PLE_NF4G32_V1\x00\x00\x00"
++_PLE_NF4G32_HEADER_SIZE = 64
++_PLE_NF4G32_ROW_BYTES = 72
++_PLE_NF4_LEVELS = (
++    -1.0,
++    -0.6961928009986877,
++    -0.5250730514526367,
++    -0.39491748809814453,
++    -0.28444138169288635,
++    -0.18477343022823334,
++    -0.09105003625154495,
++    0.0,
++    0.07958029955625534,
++    0.16093020141124725,
++    0.24611230194568634,
++    0.33791524171829224,
++    0.44070982933044434,
++    0.5626170039176941,
++    0.7229568362236023,
++    1.0,
++)
++
++
++@triton.jit
++def _decode_ple_nf4_g32_kernel(
++    packed_ptr,
++    codebook_ptr,
++    out_ptr,
++    ROW_BYTES: tl.constexpr,
++    DIM: tl.constexpr,
++):
++    row = tl.program_id(0)
++    col = tl.arange(0, DIM)
++    base = packed_ptr + row.to(tl.int64) * ROW_BYTES
++    byte_idx = col >> 1
++    shift = (col & 1) << 2
++    packed_byte = tl.load(base + byte_idx)
++    code = (packed_byte >> shift) & 0x0F
++    val = tl.load(codebook_ptr + code.to(tl.int32))
++    grp = col >> 5
++    lo = tl.load(base + 64 + grp * 2).to(tl.uint16)
++    hi = tl.load(base + 64 + grp * 2 + 1).to(tl.uint16)
++    scale = (lo | (hi << 8)).to(tl.float16, bitcast=True).to(tl.float32)
++    tl.store(out_ptr + row.to(tl.int64) * DIM + col, val * scale)
++
++
+ class Qwen4ExpPLEDiskOffloadEmbedding(Qwen4ExpPLEEmbedding):
+     """PLE rows read on the host from the checkpoint shard files.
+ 
+@@ -125,6 +176,119 @@
          self._bound = False
          self._fds: dict[str, int] = {}
          self._sources: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
@@ -34,10 +91,137 @@ diff -ruN a/vllm/models/qwen4_exp/nvidia/ngram_embedding.py b/vllm/models/qwen4_
 +            max_workers=8, thread_name_prefix="ple-read"
 +        )
 +        self._pending_stage_future = None
++        self._nf4_mmap_path = os.environ.get("VLLM_QWEN4_PLE_NF4_PATH", "").strip()
++        self._nf4_mmap_enabled = False
++        self._nf4_mmap = None
++        self._nf4_table: torch.Tensor | None = None
++        self._nf4_host: torch.Tensor | None = None
++        self._nf4_staging: torch.Tensor | None = None
++        self._nf4_output: torch.Tensor | None = None
++        self._nf4_codebook: torch.Tensor | None = None
++        if (
++            self._nf4_mmap_path
++            and os.path.isfile(self._nf4_mmap_path)
++            and not self._nvfp4
++            and not self._dummy
++            and embedding_dim == 128
++        ):
++            self._init_nf4_mmap(
++                self._nf4_mmap_path, rows, embedding_dim, params_dtype, device, pin
++            )
++
++    def _init_nf4_mmap(
++        self,
++        path: str,
++        rows: tuple[int, int],
++        embedding_dim: int,
++        params_dtype: torch.dtype,
++        device: torch.device,
++        pin: bool,
++    ) -> None:
++        with open(path, "rb") as f:
++            hdr = f.read(_PLE_NF4G32_HEADER_SIZE)
++        if len(hdr) != _PLE_NF4G32_HEADER_SIZE:
++            raise ValueError(f"Invalid PLE NF4 file header: {path}")
++        magic, num_rows, dim, group_size, row_bytes, _shard_size, _ = struct.unpack(
++            "<16sQIIIQ20s", hdr
++        )
++        if (
++            magic != _PLE_NF4G32_MAGIC
++            or dim != embedding_dim
++            or group_size != 32
++            or row_bytes != _PLE_NF4G32_ROW_BYTES
++            or num_rows != self.org_vocab_size
++        ):
++            raise ValueError(
++                f"PLE NF4 file {path} mismatch: magic={magic!r} num_rows={num_rows} "
++                f"(expected {self.org_vocab_size}), dim={dim}, g={group_size}, row_bytes={row_bytes}"
++            )
++        mm = np.memmap(
++            path,
++            dtype=np.uint8,
++            mode="r",
++            offset=_PLE_NF4G32_HEADER_SIZE,
++            shape=(num_rows, row_bytes),
++        )
++        try:
++            mm._mmap.madvise(mmap.MADV_RANDOM)
++        except OSError:
++            pass
++        with warnings.catch_warnings():
++            warnings.simplefilter("ignore", UserWarning)
++            table = torch.from_numpy(mm)
++        self._nf4_mmap = mm
++        self._nf4_table = table
++        self._nf4_host = torch.empty(
++            (*rows, row_bytes), dtype=torch.uint8, device="cpu", pin_memory=pin
++        )
++        self._nf4_staging = torch.zeros(
++            (*rows, row_bytes), dtype=torch.uint8, device=device
++        )
++        self._nf4_output = torch.zeros(
++            (*rows, embedding_dim), dtype=params_dtype, device=device
++        )
++        self._nf4_codebook = torch.tensor(
++            _PLE_NF4_LEVELS, dtype=torch.float32, device=device
++        )
++        self._nf4_mmap_enabled = True
++        logger.info(
++            "Enabled shared NF4-g32 mmap PLE table: %s (rows=%d, %.2f GiB)",
++            path,
++            num_rows,
++            os.path.getsize(path) / (1024**3),
++        )
++        if os.environ.get("VLLM_QWEN4_PLE_NF4_WARMUP", "1") != "0":
++            # Only rank 0 warms the shared OS page cache in background to avoid duplicate I/O.
++            try:
++                is_rank0 = (device.index in (None, 0))
++            except Exception:
++                is_rank0 = True
++            if is_rank0:
++                def _warm_page_cache() -> None:
++                    try:
++                        fd = os.open(path, os.O_RDONLY)
++                        try:
++                            os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_WILLNEED)
++                            buf = bytearray(16 * 1024 * 1024)
++                            mv = memoryview(buf)
++                            while os.readv(fd, [mv]) > 0:
++                                pass
++                        finally:
++                            os.close(fd)
++                        logger.info("PLE NF4-g32 page cache warmup complete: %s", path)
++                    except Exception as exc:
++                        logger.warning("PLE NF4-g32 warmup skipped: %s", exc)
++
++                threading.Thread(
++                    target=_warm_page_cache, name="ple-nf4-warmup", daemon=True
++                ).start()
  
      def allocate_embedding_weight(
          self,
-@@ -184,10 +192,13 @@
+@@ -143,6 +307,9 @@
+         name: str,
+     ) -> None:
+         """Keep a checkpoint shard as a zero-copy byte view of its storage."""
++        if self._nf4_mmap_enabled:
++            self._shard_size = shard_size
++            return
+         if self._bound:
+             raise RuntimeError("PLE disk offload does not support weight reload")
+         dtype = getattr(self, name).dtype
+@@ -158,6 +325,10 @@
+ 
+     def bind_file_shards(self) -> None:
+         """Record each shard's file and offset and release the loader's views."""
++        if self._nf4_mmap_enabled:
++            self._shards.clear()
++            self._bound = True
++            return
+         if self._bound or self._dummy:
+             self._bound = True
+             return
+@@ -184,11 +355,36 @@
          self._bound = True
  
      def copy_ids_to_host(self, ids: torch.Tensor) -> None:
@@ -51,9 +235,32 @@ diff -ruN a/vllm/models/qwen4_exp/nvidia/ngram_embedding.py b/vllm/models/qwen4_
 -        """Read the rows of `_host_ids[:num_tokens]` and copy them to staging."""
 +    def _stage_cpu_rows(self, num_tokens: int) -> None:
          ids = self._host_ids[:num_tokens].flatten()
++        if self._nf4_mmap_enabled:
++            assert self._nf4_table is not None and self._nf4_host is not None
++            out = self._nf4_host[:num_tokens].flatten(0, 1)
++            n = ids.numel()
++            if n <= 512:
++                torch.index_select(self._nf4_table, 0, ids, out=out)
++            else:
++                workers = min(4, (n + 511) // 512)
++                chunk = (n + workers - 1) // workers
++                futs = [
++                    self._read_executor.submit(
++                        torch.index_select,
++                        self._nf4_table,
++                        0,
++                        ids[lo : min(lo + chunk, n)],
++                        out=out[lo : min(lo + chunk, n)],
++                    )
++                    for lo in range(0, n, chunk)
++                ]
++                for fut in futs:
++                    fut.result()
++            return
          if not self._fds:
              for _, host, _ in self._planes.values():
-@@ -202,6 +213,19 @@
+                 host[:num_tokens].view(torch.uint8).zero_()
+@@ -202,6 +398,25 @@
                  out = host[:num_tokens].flatten(0, 1).view(torch.uint8)
                  self._read_rows(name, shard, local, rows[: ids.numel()])
                  torch.index_select(rows[: ids.numel()], 0, inverse, out=out)
@@ -70,10 +277,16 @@ diff -ruN a/vllm/models/qwen4_exp/nvidia/ngram_embedding.py b/vllm/models/qwen4_
 +            )
 +            return
 +        self._stage_cpu_rows(num_tokens)
++        if self._nf4_mmap_enabled:
++            assert self._nf4_staging is not None and self._nf4_host is not None
++            self._nf4_staging[:num_tokens].copy_(
++                self._nf4_host[:num_tokens], non_blocking=True
++            )
++            return
          for staging, host, _ in self._planes.values():
              staging[:num_tokens].copy_(host[:num_tokens], non_blocking=True)
  
-@@ -219,7 +243,7 @@
+@@ -219,7 +434,7 @@
          first, last = start // page, (start + row_bytes - 1) // page
          run = torch.ones_like(first, dtype=torch.bool)
          run[1:] = (first[1:] > last[:-1] + 1) | (shard[1:] != shard[:-1])
@@ -82,7 +295,7 @@ diff -ruN a/vllm/models/qwen4_exp/nvidia/ngram_embedding.py b/vllm/models/qwen4_
          for fd, lo, hi in zip(
              fds[shard[run]].tolist(),
              first[run].tolist(),
-@@ -228,15 +252,47 @@
+@@ -228,15 +443,72 @@
              os.posix_fadvise(
                  fd, lo * page, (hi - lo + 1) * page, os.POSIX_FADV_WILLNEED
              )
@@ -126,13 +339,39 @@ diff -ruN a/vllm/models/qwen4_exp/nvidia/ngram_embedding.py b/vllm/models/qwen4_
 +            fut.result()
  
      def staged_rows(self, num_tokens: int) -> torch.Tensor:
-         """Return this step's staged rows, decoded if they are NVFP4."""
+-        """Return this step's staged rows, decoded if they are NVFP4."""
++        """Return this step's staged rows, decoded if they are NVFP4 or NF4-g32."""
 +        if self._pending_stage_future is not None:
 +            fut = self._pending_stage_future
 +            self._pending_stage_future = None
 +            fut.result()
-+            for staging, host, _ in self._planes.values():
-+                staging[:num_tokens].copy_(host[:num_tokens], non_blocking=True)
++            if self._nf4_mmap_enabled:
++                assert self._nf4_staging is not None and self._nf4_host is not None
++                self._nf4_staging[:num_tokens].copy_(
++                    self._nf4_host[:num_tokens], non_blocking=True
++                )
++            else:
++                for staging, host, _ in self._planes.values():
++                    staging[:num_tokens].copy_(host[:num_tokens], non_blocking=True)
++        if self._nf4_mmap_enabled:
++            assert (
++                self._nf4_staging is not None
++                and self._nf4_output is not None
++                and self._nf4_codebook is not None
++            )
++            packed = self._nf4_staging[:num_tokens]
++            out = self._nf4_output[:num_tokens]
++            num_rows = packed.shape[0] * packed.shape[1]
++            if num_rows > 0:
++                _decode_ple_nf4_g32_kernel[(num_rows,)](
++                    packed.view(num_rows, _PLE_NF4G32_ROW_BYTES),
++                    self._nf4_codebook,
++                    out.view(num_rows, 128),
++                    ROW_BYTES=_PLE_NF4G32_ROW_BYTES,
++                    DIM=128,
++                    num_warps=4,
++                )
++            return out.flatten(-2)
          weight, *scale = (
              staging[:num_tokens] for staging, _, _ in self._planes.values()
          )
