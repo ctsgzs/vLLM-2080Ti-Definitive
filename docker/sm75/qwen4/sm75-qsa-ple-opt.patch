@@ -11,6 +11,46 @@
                  and parallel_config.pipeline_parallel_size == 1
 Binary files base_v034/vllm/model_executor/models/__pycache__/config.cpython-314.pyc and patched_clean/vllm/model_executor/models/__pycache__/config.cpython-314.pyc differ
 Binary files base_v034/vllm/model_executor/warmup/__pycache__/qwen4_exp_qsa_warmup.cpython-314.pyc and patched_clean/vllm/model_executor/warmup/__pycache__/qwen4_exp_qsa_warmup.cpython-314.pyc differ
+--- a/vllm/models/qwen4_exp/nvidia/hyperconnection.py	2026-12-06 15:42:43.325959577 +0800
++++ b/vllm/models/qwen4_exp/nvidia/hyperconnection.py	2026-12-06 15:42:43.326810077 +0800
+@@ -127,17 +127,24 @@
+                 prefix=maybe_prefix(prefix, "input_mix_weight_down"),
+                 return_bias=False,
+             )
++        from vllm.config import get_current_vllm_config_or_none
++
++        _vllm_cfg = get_current_vllm_config_or_none()
++        _hc_quant_cfg = _vllm_cfg.quant_config if _vllm_cfg is not None else None
+         self.input_mix_weight_up = ReplicatedLinear(
+             self.hc_lowrank,
+             self.hyper_hidden_size,
+             bias=False,
+             params_dtype=config.params_dtype,
+-            quant_config=None,
++            quant_config=_hc_quant_cfg,
+             prefix=maybe_prefix(prefix, "input_mix_weight_up"),
+             return_bias=False,
+         )
+-        self._use_hc_up_gate_mix = not envs.VLLM_BATCH_INVARIANT and (
+-            hc_up_gate_mix_supported(self.input_mix_weight_up.weight, self.hc_count)
++        self._use_hc_up_gate_mix = (
++            not envs.VLLM_BATCH_INVARIANT
++            and hasattr(self.input_mix_weight_up, "weight")
++            and self.input_mix_weight_up.weight.dtype in (torch.float16, torch.bfloat16)
++            and hc_up_gate_mix_supported(self.input_mix_weight_up.weight, self.hc_count)
+         )
+ 
+     def _down_and_inject(
+--- a/vllm/models/qwen4_exp/nvidia/model.py	2026-12-06 15:42:43.325116678 +0800
++++ b/vllm/models/qwen4_exp/nvidia/model.py	2026-12-06 15:42:43.326622077 +0800
+@@ -788,6 +788,7 @@
+             self.lm_head = ParallelLMHead(
+                 config.vocab_size,
+                 config.hidden_size,
++                quant_config=vllm_config.quant_config,
+                 prefix=maybe_prefix(prefix, "lm_head"),
+             )
+         else:
 --- a/vllm/models/qwen4_exp/nvidia/ngram_embedding.py	2026-12-05 01:19:14.000000000 +0800
 +++ b/vllm/models/qwen4_exp/nvidia/ngram_embedding.py	2026-12-06 13:43:08.099099972 +0800
 @@ -3,6 +3,10 @@

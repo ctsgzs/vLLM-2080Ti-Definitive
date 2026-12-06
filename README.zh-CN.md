@@ -21,14 +21,15 @@ profile 和验证资料。它基于上游 vLLM。再发布派生版本时必须�
 `vllm/vllm-openai:v0.34.0`。 [上游发行版](https://github.com/vllm-project/vllm/releases/tag/v0.34.0)
 
 > **本 Fork 增强说明（`ctsgzs/vLLM-2080Ti-Definitive`，基于 [`weicj/vLLM-2080Ti-Definitive`](https://github.com/weicj/vLLM-2080Ti-Definitive)）**：
-> 新增原生 SM75 PTX `m16n8k8` QSA 稀疏注意力内核（`qsa_sm75_sparse.cu`，2.09× 提速、0 溢出、11.1 KiB 共享内存）、256-CTA `LDG.128` 向量化 FlashQLA GDN 预填内核（`gdn_forward.cu`，3.25× 提速）、SM75 QSA Indexer cuBLAS + TP2 行切分快路径、**`10.73 GiB NF4-g32` 共享 `mmap` 常驻内存 PLE 词表**（`cos=0.9962`、`0.033 ms` Triton GPU 反量化）、`W4A16-FP8PLE` + DFlash2（`3×256K` FP8 KV），以及跨重启 NVMe 硬盘 KV 缓存持久化方案。详见 **[双 2080 Ti Qwen4 优化与硬盘 KV 缓存复现指南](docs/QWEN4_SM75_OPTIMIZATION.zh-CN.md)**（[English](docs/QWEN4_SM75_OPTIMIZATION.md)）。
+> 新增原生 SM75 PTX `m16n8k8` QSA 预填、Split-K 解码（3.54×）与常驻网格 QSA Indexer 解码（111K 提速 6.51×）三大 0 溢出内核（`qsa_sm75_sparse.cu`）、修复上游 Triton 滑动窗口 3D Split-K 饥饿 Bug（DFlash2 32K+ 提速 9.1×，`643.5 → 70.7 µs`）、256-CTA `LDG.128` 向量化 FlashQLA GDN 预填内核（`gdn_forward.cu`，3.25×）、**`10.73 GiB NF4-g32` 共享 `mmap` 常驻内存 PLE 词表**（`cos=0.9962`、`0.033 ms` GPU 反量化）、离线 **FP8 W8A16 Marlin 稠密层 + `lm_head` + HyperConnection-Up 瘦身工具**（`tools/qwen4-sm75/quantize_dense_w8a16.py`，`min_cos=0.9996`，显存 KV 突破 **104 万 tokens**），以及跨重启 NVMe 硬盘 KV 缓存持久化方案。详见 **[双 2080 Ti Qwen4 优化与硬盘 KV 缓存复现指南](docs/QWEN4_SM75_OPTIMIZATION.zh-CN.md)**（[English](docs/QWEN4_SM75_OPTIMIZATION.md)）。
 >
-> **本 Fork 实测成绩** *（2× RTX 2080 Ti 22GB，TP=2，250W，`Qwen4-35B-A3B-W4A16-FP8PLE`，`NF4-g32` PLE `10.73 GiB` 常驻内存，FP8 KV `888K` tokens / `3.39× 256K`，DFlash2 `k=7`，`flashqla_legacy`）*：
+> **本 Fork 实测成绩** *（2× RTX 2080 Ti 22GB，TP=2，250W，`Qwen4-35B-A3B-W4A16` + `W8Dense-FP8-Full` + `NF4-g32` PLE `10.73 GiB` 常驻内存，FP8 KV **`1,040,227` tokens / `3.97× 262K`**，DFlash2 `k=7`，`flashqla_legacy`）*：
 >
-> | 测试项 | 优化后 SM75（本 Fork，`prefill6k` 里程碑） | 优化前基线 |
+> | 测试项 | 优化后 SM75（本 Fork，Wave 3 `opt8` 里程碑） | 优化前基线 |
 > | :--- | :--- | :--- |
-> | **高熵长上下文冷预填（4K–111K，0% 缓存）** | **6,049 / 6,133 / 6,037 / 6,265 / 6,036 tok/s**（4K / 8K / 38K / 56K / 111K；111K 首字 `18.48s`） | 1,795 tok/s（16K）/ 2,113 tok/s（32K，220W）/ 3,580 tok/s（111K FP8 读盘） |
-> | **6 题多轮网安运维工具调用压测** | **6/6 全过（0 解析错），`150.3 tok/s`**，总耗时 80.95s，DFlash2 接受 `3.85`（短上下文纯解码 `~169–175 tok/s`） | 6/6 全过，`130.5 tok/s`，总耗时 99.22s，接受 `3.68` |
+> | **高熵长上下文冷预填（4K–113K，0% 缓存）** | **6,049 / 6,265 / 6,109 tok/s**（4K / 56K / 113K；113K 首字 `18.51s`） | 1,795 tok/s（16K）/ 3,580 tok/s（111K FP8 读盘） |
+> | **单流逐字解码（Decode）单步耗时与吞吐** | 短文 **`14.1–14.4 ms/步`**（真实写代码 **`252.2 tok/s`**，峰值 **`427.3 tok/s`**）；**113K 上下文 `15.3–15.6 ms/步`**（峰值 **`467.3 tok/s`**，跨越 113K 仅增 1.2ms！） | 短文 `18.5 ms/步`（`~169 tok/s`），111K 跌至 `~30+ ms/步` |
+> | **10 题综合质检与工具调用** | **10/10 全过**（多步算术、应用题、中文逻辑、严格 JSON、Python 可执行代码、二分查错、16K 大海捞针、天气工具调用） | 6/6 网安工具调用全过 |
 > | **32K 跨容器重启 NVMe 硬盘 KV 缓存** | **首字延迟 TTFT `0.977s`**（`docker restart` 后 SSD 命中 `29,952 / 32,197` ≈ **93%**，口令准确找回） | 冷请求 TTFT `7.285s`（**提速 7.5×**） |
 
 仓库维护 SM75 补丁、FlashQLA 扩展、启动脚本和硬件 profile。
