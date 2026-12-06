@@ -1,6 +1,6 @@
 diff -ruN a/vllm/model_executor/models/config.py b/vllm/model_executor/models/config.py
---- a/vllm/model_executor/models/config.py	2026-12-05 23:03:05.175501004 +0800
-+++ b/vllm/model_executor/models/config.py	2026-12-05 23:03:05.176453304 +0800
+--- a/vllm/model_executor/models/config.py	2026-12-06 12:40:38.866045369 +0800
++++ b/vllm/model_executor/models/config.py	2026-12-06 12:40:38.866644369 +0800
 @@ -1416,7 +1416,7 @@
                  and model_config.architecture == "Qwen4MoeForConditionalGeneration"
                  and spec_config.method == "dflash"
@@ -10,9 +10,11 @@ diff -ruN a/vllm/model_executor/models/config.py b/vllm/model_executor/models/co
                      or supports_qwen4_autoround
                  )
                  and parallel_config.pipeline_parallel_size == 1
+Binary files a/vllm/model_executor/models/__pycache__/config.cpython-314.pyc and b/vllm/model_executor/models/__pycache__/config.cpython-314.pyc differ
+Binary files a/vllm/model_executor/warmup/__pycache__/qwen4_exp_qsa_warmup.cpython-314.pyc and b/vllm/model_executor/warmup/__pycache__/qwen4_exp_qsa_warmup.cpython-314.pyc differ
 diff -ruN a/vllm/models/qwen4_exp/nvidia/ngram_embedding.py b/vllm/models/qwen4_exp/nvidia/ngram_embedding.py
---- a/vllm/models/qwen4_exp/nvidia/ngram_embedding.py	2026-12-05 23:01:39.510344182 +0800
-+++ b/vllm/models/qwen4_exp/nvidia/ngram_embedding.py	2026-12-05 23:01:40.799344038 +0800
+--- a/vllm/models/qwen4_exp/nvidia/ngram_embedding.py	2026-12-05 01:19:14.000000000 +0800
++++ b/vllm/models/qwen4_exp/nvidia/ngram_embedding.py	2026-12-06 12:40:38.866827569 +0800
 @@ -3,6 +3,7 @@
  """Qwen4Exp n-gram embeddings with device, pinned-host and disk storage."""
  
@@ -134,35 +136,12 @@ diff -ruN a/vllm/models/qwen4_exp/nvidia/ngram_embedding.py b/vllm/models/qwen4_
          weight, *scale = (
              staging[:num_tokens] for staging, _, _ in self._planes.values()
          )
+Binary files a/vllm/models/qwen4_exp/nvidia/ops/__pycache__/qsa.cpython-314.pyc and b/vllm/models/qwen4_exp/nvidia/ops/__pycache__/qsa.cpython-314.pyc differ
+Binary files a/vllm/models/qwen4_exp/nvidia/ops/__pycache__/qsa_indexer.cpython-314.pyc and b/vllm/models/qwen4_exp/nvidia/ops/__pycache__/qsa_indexer.cpython-314.pyc differ
 diff -ruN a/vllm/models/qwen4_exp/nvidia/ops/qsa_indexer.py b/vllm/models/qwen4_exp/nvidia/ops/qsa_indexer.py
---- a/vllm/models/qwen4_exp/nvidia/ops/qsa_indexer.py	2026-12-05 23:03:05.174526504 +0800
-+++ b/vllm/models/qwen4_exp/nvidia/ops/qsa_indexer.py	2026-12-05 23:03:05.176965504 +0800
-@@ -563,6 +563,24 @@
-     assert block_indices.shape == (q.shape[0], token_topk // compress_ratio)
-     assert decode_query_len > 0 and q.shape[0] % decode_query_len == 0
-     assert q.dtype == k_cache.dtype, "Q and the compressed K cache must match"
-+    if (
-+        current_platform.get_device_capability() == (7, 5)
-+        and q.dtype == torch.float16
-+        and k_cache.dtype == torch.float16
-+        and not torch.cuda.is_current_stream_capturing()
-+    ):
-+        _qsa_select_paged_prefill_sm75(
-+            q=q,
-+            k_cache=k_cache,
-+            page_table=page_table,
-+            query_start_loc=query_start_loc,
-+            visible_blocks=visible_blocks,
-+            token_topk=token_topk,
-+            compress_ratio=compress_ratio,
-+            block_indices=block_indices,
-+            max_seq_len=max_seq_len,
-+        )
-+        return
-     num_requests = q.shape[0] // decode_query_len
-     assert page_table.shape[0] == num_requests
-     assert visible_blocks.shape == (q.shape[0],)
-@@ -633,6 +651,92 @@
+--- a/vllm/models/qwen4_exp/nvidia/ops/qsa_indexer.py	2026-12-06 12:39:19.700012171 +0800
++++ b/vllm/models/qwen4_exp/nvidia/ops/qsa_indexer.py	2026-12-06 12:40:38.868385768 +0800
+@@ -633,6 +633,154 @@
          all_indices.copy_(dcp.all_gather(block_indices, dim=0))
  
  
@@ -177,8 +156,10 @@ diff -ruN a/vllm/models/qwen4_exp/nvidia/ops/qsa_indexer.py b/vllm/models/qwen4_
 +    compress_ratio: int,
 +    block_indices: torch.Tensor,
 +    max_seq_len: int,
++    *,
++    tune_sm75: bool = False,
 +) -> None:
-+    """SM75 fast path for QSA indexer prefill using cuBLAS GEMM and coalesced writes."""
++    """SM75 fast path for QSA indexer prefill using cuBLAS GEMM, TP row sharding, and coalesced writes."""
 +    rows = q.shape[0]
 +    if rows == 0:
 +        return
@@ -198,16 +179,59 @@ diff -ruN a/vllm/models/qwen4_exp/nvidia/ops/qsa_indexer.py b/vllm/models/qwen4_
 +        (_TOPK_WORKSPACE_BYTES,), dtype=torch.uint8, device=q.device
 +    )
 +
-+    qsl = query_start_loc.tolist()
-+    base = qsl[0]
-+    num_reqs = min(page_table.shape[0], len(qsl) - 1)
-+    for req_idx in range(num_reqs):
-+        r0 = qsl[req_idx] - base
-+        r1 = qsl[req_idx + 1] - base
-+        if r0 >= r1:
-+            continue
++    from vllm.forward_context import get_forward_context
++
++    fc = get_forward_context()
++    qsl_cache = getattr(fc, "_sm75_qsa_idx_qsl_cache", None)
++    qsl_key = (
++        query_start_loc.data_ptr(),
++        query_start_loc.numel(),
++        visible_blocks.data_ptr(),
++        visible_blocks.numel(),
++        page_table.shape[0],
++    )
++    cached = qsl_cache.get(qsl_key) if qsl_cache is not None else None
++    if cached is not None:
++        req_ranges = cached
++    else:
++        qsl = query_start_loc.tolist()
++        base = qsl[0]
++        num_reqs = min(page_table.shape[0], len(qsl) - 1)
++        raw_ranges: list[tuple[int, int, int]] = []
++        max_vis_tensors: list[torch.Tensor] = []
++        for req_idx in range(num_reqs):
++            r0 = qsl[req_idx] - base
++            r1 = qsl[req_idx + 1] - base
++            if r0 >= r1:
++                continue
++            raw_ranges.append((req_idx, r0, r1))
++            max_vis_tensors.append(visible_blocks[r0:r1].max())
++        max_vis_vals = (
++            torch.stack(max_vis_tensors).tolist() if max_vis_tensors else []
++        )
++        req_ranges = [
++            (req_idx, r0, r1, int(mv))
++            for (req_idx, r0, r1), mv in zip(raw_ranges, max_vis_vals)
++        ]
++        if qsl_cache is None:
++            qsl_cache = {}
++            try:
++                setattr(fc, "_sm75_qsa_idx_qsl_cache", qsl_cache)
++            except Exception:
++                qsl_cache = None
++        if qsl_cache is not None:
++            qsl_cache[qsl_key] = req_ranges
++
++    tp_group = None
++    if tune_sm75 and num_heads == 4 and head_dim == 128:
++        from vllm.distributed.parallel_state import get_tp_group
++
++        cand = get_tp_group()
++        if cand.world_size in (2, 4):
++            tp_group = cand
++
++    for req_idx, r0, r1, req_max_vis in req_ranges:
 +        req_vis = visible_blocks[r0:r1]
-+        req_max_vis = int(req_vis.max().item())
 +        if req_max_vis <= block_topk:
 +            torch.where(
 +                cols_arange < req_vis.unsqueeze(1),
@@ -217,20 +241,36 @@ diff -ruN a/vllm/models/qwen4_exp/nvidia/ops/qsa_indexer.py b/vllm/models/qwen4_
 +            )
 +            continue
 +
++        req_rows = r1 - r0
++        shard_start = r0
++        shard_end = r1
++        sharded = False
++        if (
++            tp_group is not None
++            and req_rows >= 256
++            and req_rows % tp_group.world_size == 0
++            and req_max_vis >= 2048
++        ):
++            shard_rows = req_rows // tp_group.world_size
++            shard_start = r0 + tp_group.rank_in_group * shard_rows
++            shard_end = shard_start + shard_rows
++            sharded = True
++
 +        n_pages = (req_max_vis + page_size - 1) // page_size
 +        pages = page_table[req_idx, :n_pages].long().clamp(0, k_cache.shape[0] - 1)
 +        k_req = k_cache[pages].reshape(-1, head_dim)[:req_max_vis].contiguous()
 +        logits_w = min(max(64, round_up(req_max_vis, 64)), max_cols)
 +        rows_per_chunk = max(1, min(256, max_logits_bytes // (logits_w * 12)))
 +        logits_buf = q.new_empty(
-+            (min(rows_per_chunk, r1 - r0), logits_w), dtype=torch.float32
++            (min(rows_per_chunk, shard_end - shard_start), logits_w),
++            dtype=torch.float32,
 +        )
 +        if logits_w > req_max_vis:
 +            logits_buf[:, req_max_vis:].fill_(-float("inf"))
 +
 +        k_req_t = k_req.transpose(0, 1)
-+        for cs in range(r0, r1, rows_per_chunk):
-+            ce = min(cs + rows_per_chunk, r1)
++        for cs in range(shard_start, shard_end, rows_per_chunk):
++            ce = min(cs + rows_per_chunk, shard_end)
 +            c = ce - cs
 +            scores = torch.matmul(
 +                q[cs:ce].reshape(c * num_heads, head_dim), k_req_t
@@ -248,16 +288,43 @@ diff -ruN a/vllm/models/qwen4_exp/nvidia/ops/qsa_indexer.py b/vllm/models/qwen4_
 +                block_indices[cs:ce],
 +                topk_workspace,
 +            )
++        if sharded:
++            local_indices = block_indices[shard_start:shard_end]
++            block_indices[r0:r1].copy_(tp_group.all_gather(local_indices, dim=0))
 +        del logits_buf, k_req, k_req_t
-+
-+
 +
  def qsa_select_paged_prefill(
      q: torch.Tensor,
      k_cache: torch.Tensor,
+@@ -667,6 +815,25 @@
+     assert token_topk % compress_ratio == 0
+     assert block_indices.shape == (q.shape[0], token_topk // compress_ratio)
+     assert q.dtype == k_cache.dtype, "Q and the compressed K cache must match"
++    if (
++        current_platform.get_device_capability() == (7, 5)
++        and q.dtype == torch.float16
++        and k_cache.dtype == torch.float16
++        and not torch.cuda.is_current_stream_capturing()
++    ):
++        _qsa_select_paged_prefill_sm75(
++            q=q,
++            k_cache=k_cache,
++            page_table=page_table,
++            query_start_loc=query_start_loc,
++            visible_blocks=visible_blocks,
++            token_topk=token_topk,
++            compress_ratio=compress_ratio,
++            block_indices=block_indices,
++            max_seq_len=max_seq_len,
++            tune_sm75=tune_sm75,
++        )
++        return
+     rows = q.shape[0]
+     # No row scores beyond cdiv(max_seq_len, compress_ratio) compressed
+     # columns. Round up to 64 to keep the logits row stride
 diff -ruN a/vllm/models/qwen4_exp/nvidia/ops/qsa.py b/vllm/models/qwen4_exp/nvidia/ops/qsa.py
---- a/vllm/models/qwen4_exp/nvidia/ops/qsa.py	2026-12-05 23:01:39.780344152 +0800
-+++ b/vllm/models/qwen4_exp/nvidia/ops/qsa.py	2026-12-05 23:01:41.069344008 +0800
+--- a/vllm/models/qwen4_exp/nvidia/ops/qsa.py	2026-12-05 01:19:14.000000000 +0800
++++ b/vllm/models/qwen4_exp/nvidia/ops/qsa.py	2026-12-06 12:40:38.868104568 +0800
 @@ -15,6 +15,11 @@
  from vllm.platforms import current_platform
  from vllm.triton_utils import HAS_TRITON, tl, triton
@@ -270,7 +337,7 @@ diff -ruN a/vllm/models/qwen4_exp/nvidia/ops/qsa.py b/vllm/models/qwen4_exp/nvid
  
  @lru_cache(maxsize=1)
  def _is_sm120() -> bool:
-@@ -668,6 +673,332 @@
+@@ -668,6 +673,353 @@
      return BLOCK_N, num_warps, num_tiles, num_splits
  
  
@@ -430,18 +497,39 @@ diff -ruN a/vllm/models/qwen4_exp/nvidia/ops/qsa.py b/vllm/models/qwen4_exp/nvid
 +    selection_width = logical_indices.shape[1] - 1
 +    output_gate_view = output_gate.view_as(q)
 +
-+    t2r = token_to_req.tolist()
-+    spans: list[tuple[int, int, int]] = []
-+    start = 0
-+    cur = t2r[0]
-+    for i in range(1, num_tokens):
-+        if t2r[i] != cur:
-+            spans.append((start, i, cur))
-+            start = i
-+            cur = t2r[i]
-+    spans.append((start, num_tokens, cur))
++    from vllm.forward_context import get_forward_context
 +
-+    seq_lens_list = seq_lens.tolist()
++    fc = get_forward_context()
++    span_cache = getattr(fc, "_sm75_qsa_span_cache", None)
++    span_key = (
++        token_to_req.data_ptr(),
++        num_tokens,
++        seq_lens.data_ptr(),
++        seq_lens.numel(),
++    )
++    cached_spans = span_cache.get(span_key) if span_cache is not None else None
++    if cached_spans is not None:
++        spans, seq_lens_list = cached_spans
++    else:
++        t2r = token_to_req.tolist()
++        spans = []
++        start = 0
++        cur = t2r[0]
++        for i in range(1, num_tokens):
++            if t2r[i] != cur:
++                spans.append((start, i, cur))
++                start = i
++                cur = t2r[i]
++        spans.append((start, num_tokens, cur))
++        seq_lens_list = seq_lens.tolist()
++        if span_cache is None:
++            span_cache = {}
++            try:
++                setattr(fc, "_sm75_qsa_span_cache", span_cache)
++            except Exception:
++                span_cache = None
++        if span_cache is not None:
++            span_cache[span_key] = (spans, seq_lens_list)
 +    BLOCK_T = 32
 +    is_uint8 = k_cache.dtype == torch.uint8
 +
@@ -603,7 +691,7 @@ diff -ruN a/vllm/models/qwen4_exp/nvidia/ops/qsa.py b/vllm/models/qwen4_exp/nvid
  def qsa_sparse_paged_attention(
      q: torch.Tensor,
      k_cache: torch.Tensor,
-@@ -1185,6 +1516,7 @@
+@@ -1185,6 +1537,7 @@
  __all__ = [
      "qsa_compress_groups_with_ratio",
      "qsa_sparse_paged_attention",
@@ -611,9 +699,12 @@ diff -ruN a/vllm/models/qwen4_exp/nvidia/ops/qsa.py b/vllm/models/qwen4_exp/nvid
      "qsa_store_cache_rows",
      "warmup_qsa_sparse_paged_attention",
  ]
+Binary files a/vllm/models/qwen4_exp/nvidia/__pycache__/ngram_embedding.cpython-314.pyc and b/vllm/models/qwen4_exp/nvidia/__pycache__/ngram_embedding.cpython-314.pyc differ
+Binary files a/vllm/models/qwen4_exp/nvidia/__pycache__/qsa.cpython-314.pyc and b/vllm/models/qwen4_exp/nvidia/__pycache__/qsa.cpython-314.pyc differ
+Binary files a/vllm/models/qwen4_exp/nvidia/__pycache__/qsa_indexer.cpython-314.pyc and b/vllm/models/qwen4_exp/nvidia/__pycache__/qsa_indexer.cpython-314.pyc differ
 diff -ruN a/vllm/models/qwen4_exp/nvidia/qsa.py b/vllm/models/qwen4_exp/nvidia/qsa.py
---- a/vllm/models/qwen4_exp/nvidia/qsa.py	2026-12-05 23:01:40.301344093 +0800
-+++ b/vllm/models/qwen4_exp/nvidia/qsa.py	2026-12-05 23:01:41.561343953 +0800
+--- a/vllm/models/qwen4_exp/nvidia/qsa.py	2026-12-05 01:19:14.000000000 +0800
++++ b/vllm/models/qwen4_exp/nvidia/qsa.py	2026-12-06 12:40:38.867374369 +0800
 @@ -279,7 +279,10 @@
                  "Qwen4Exp QSA requires K/V to match Q or use FP8 E4M3"
              )
