@@ -1,9 +1,46 @@
 <!-- markdownlint-disable MD001 MD041 -->
 # ⚡ vLLM 2080 Ti Definitive Edition
 
-![vLLM 2080 Ti Definitive Edition cover](docs/assets/vllm-2080ti-definitive-title.jpeg)
-
 Language: English | [简体中文](README.zh-CN.md)
+
+## 🏆 Dual RTX 2080 Ti (2018 Turing SM75) × Qwen4-35B-A3B Headline Results (`ctsgzs` Fork)
+
+> **6,109 tok/s Cold Prefill at 113K · 14.1 ms/step Decode (Up to 467 tok/s at 113K, Flat +1.2 ms Across 113K!) · Up to 1.04M GPU KV Tokens · 10.73 GiB RAM-Resident NF4 PLE · Cross-Restart NVMe SSD KV Cache**
+
+*Hardware: 2× RTX 2080 Ti 22GB (SM75, NVLink NV2, 250W) · Model: `Qwen4-35B-A3B-W4A16` + `W8Dense-FP8-Full` + `NF4-g32` PLE (`10.73 GiB` shared-`mmap` RAM-resident) + DFlash2 (`k=7`) · Based on [`weicj/vLLM-2080Ti-Definitive`](https://github.com/weicj/vLLM-2080Ti-Definitive) (`v0.3.4` / vLLM `v0.34.0`)*
+
+| Benchmark | This Fork (Wave 3 `v0.3.4-qwen4-wave3`) | Pre-Opt Baseline | Gain |
+| :--- | :--- | :--- | :--- |
+| **Cold Prefill (0% cache, 4K → 56K → 113K)** | **`6,049` / `6,265` / `6,109 tok/s`** (`113K` TTFT **`18.51s`**) | `1,795` (16K) / `3,580 tok/s` (111K FP8-SSD) | **+71% – 3.4×** |
+| **Short-Context Decode (`41–49 tok`)** | **`14.1–14.4 ms/step`** · Python Code **`252.2 tok/s`** · Peak **`427.3 tok/s`** | `18.5 ms/step` (`~169 tok/s`) | **-23.8% latency** |
+| **113K Long-Context Decode (`113,101 tok`)** | **`15.3–15.6 ms/step`** · Peak **`467.3 tok/s`** (only **`+1.2 ms`** vs 41 tok!) | `~30+ ms/step` (`~110 tok/s`) | **~2.0× faster** |
+| **248K Extreme-Context Decode (`247,652 tok`)** | Python LRU Code **`175.2 tok/s`** | — | Flat near 262K |
+| **Pure GPU FP8 KV Cache Capacity** | **`925,017 tok`** (`3.53× 262K` @ `util=0.92`, **`1.7 GiB` VRAM headroom/card**; up to **`1,040,227 tok`** / `3.97× 262K` @ `0.96`) | `888K tok` (`3.39× 262K` @ `0.96`) | **+152K KV / +1.1 GiB/GPU** |
+| **10-Task Quality & Tool-Calling Suite** | **10/10 PASS** (exact math, algebra, CN logic, strict JSON, exec Python, bug-finding, 16K needle, weather tool-call) | 6/6 ops tool-calling PASS | **0 quality drop** |
+| **32K Cross-Restart NVMe SSD KV Cache** | **TTFT `0.977s`** (`93%` SSD hit after `docker restart`, exact recall) | Cold TTFT `7.285s` | **7.5× faster TTFT** |
+
+<details>
+<summary><strong>🔧 Key SM75 Kernel & Systems Optimizations Included in This Fork</strong></summary>
+
+1. **Native SM75 PTX `m16n8k8` QSA Suite (`docker/sm75/qwen4/qsa_sm75_sparse.cu`, 0 spill)**:
+   - QSA Sparse Prefill: `5.105 → 2.444 ms` (**`2.09×`**, smem `30.3 → 11.1 KiB`, `cos=1.0000000`)
+   - QSA Sparse Decode Split-K (`NUM_SPLITS=8`, CUDA-Graph safe): `177.2 → 50.0 µs` (**`3.54×`**, `cos=0.9999999`)
+   - Persistent QSA Indexer Decode (`42` regs, coalesced row-major store): `194.5 → 29.9 µs` at 111K (**`6.51×`**, `max_err=1e-6`)
+2. **Upstream Triton 3D Sliding-Window Split-K Starvation Bugfix (`sm75-qsa-ple-opt.patch`)**:
+   - Fixes DFlash2 SWA 3D split-K dividing `seq_len` instead of `sliding_window=2048` + SM75 2-warp launch: `643.5 → 70.7 µs` at 32K+ (**`9.1×`**, saving `2.87 ms/step`)
+3. **256-CTA `LDG.128` FlashQLA GDN Prefill Kernel (`tools/flashqla_sm75_patches/gdn_forward.cu`)**:
+   - `3.619 → 1.114 ms` (**`3.25×`**, 0 spill, 54 regs, `max_diff=2e-6`)
+4. **10.73 GiB NF4-g32 Shared-`mmap` RAM-Resident PLE (`tools/qwen4-sm75/quantize_ple_nf4.py`)**:
+   - Shrinks 20 GiB FP8 PLE to `10.73 GiB` zero-copy across TP0/TP1 (`avg_cos=0.9962`, `0.033 ms` Triton GPU decode)
+5. **Offline FP8 W8A16 Marlin Dense + `lm_head` + HyperConnection-Up Slimming (`tools/qwen4-sm75/quantize_dense_w8a16.py`)**:
+   - 342 dense BF16 tensors (`3.91 → 1.96 GiB`, `min_cos=0.9996`, converts in ~47s on CPU, zero calibration GPU needed)
+6. **Guide**: See **[Qwen4 SM75 Optimization & SSD KV Guide](docs/QWEN4_SM75_OPTIMIZATION.md)** ([简体中文](docs/QWEN4_SM75_OPTIMIZATION.zh-CN.md)).
+
+</details>
+
+---
+
+![vLLM 2080 Ti Definitive Edition cover](docs/assets/vllm-2080ti-definitive-title.jpeg)
 
 The definitive vLLM inference runtime for dual RTX 2080 Ti and other SM75 GPUs,
 including Tesla T10/T40/T4, TITAN RTX, and Quadro RTX 6000/8000.
@@ -20,18 +57,6 @@ For usage feedback, feature requests, and community discussion, join the
 
 Current version is `v0.3.4` on branch `0.3.x`, based on the official
 vLLM Docker image `vllm/vllm-openai:v0.34.0`. [Upstream release](https://github.com/vllm-project/vllm/releases/tag/v0.34.0)
-
-> **Fork Enhancements (`ctsgzs/vLLM-2080Ti-Definitive`, based on [`weicj/vLLM-2080Ti-Definitive`](https://github.com/weicj/vLLM-2080Ti-Definitive))**:
-> Adds native SM75 PTX `m16n8k8` QSA Prefill, Split-K Decode (3.54×), and persistent QSA Indexer Decode (6.51× at 111K) kernels (`qsa_sm75_sparse.cu`, 0 spill), fixes the upstream Triton 3D sliding-window split-K starvation bug for DFlash2 (9.1× at 32K+, `643.5 → 70.7 µs`), adds 256-CTA `LDG.128`-vectorized FlashQLA GDN prefill (`gdn_forward.cu`, 3.25×), **`10.73 GiB NF4-g32` shared-mmap RAM-resident PLE table** (`cos=0.9962`, `0.033 ms` GPU decode), offline **FP8 W8A16 Marlin dense-layer + `lm_head` + HyperConnection-Up slimming** (`tools/qwen4-sm75/quantize_dense_w8a16.py`, `min_cos=0.9996`, **1.04M GPU KV tokens**), and cross-restart NVMe SSD KV Cache persistence. See **[Qwen4 SM75 Optimization & SSD KV Guide](docs/QWEN4_SM75_OPTIMIZATION.md)** ([简体中文](docs/QWEN4_SM75_OPTIMIZATION.zh-CN.md)).
->
-> **Fork Validated Benchmarks** *(2× RTX 2080 Ti 22GB, TP=2, 250W, `Qwen4-35B-A3B-W4A16` + `W8Dense-FP8-Full` + `NF4-g32` PLE `10.73 GiB` RAM-resident, FP8 KV **`1,040,227` tokens / `3.97× 262K`**, DFlash2 `k=7`, `flashqla_legacy`)*:
->
-> | Benchmark | Optimized SM75 (`ctsgzs` Fork, Wave 3 `opt8`) | Pre-Opt Baseline |
-> | :--- | :--- | :--- |
-> | **High-Entropy Cold Prefill (4K–113K, 0% cache)** | **6,049 / 6,265 / 6,109 tok/s** (4K / 56K / 113K; 113K TTFT `18.51s`) | 1,795 tok/s (16K) / 3,580 tok/s (111K FP8-SSD) |
-> | **Single-Stream Decode Step Latency & Throughput** | **`14.1–14.4 ms/step`** short (**`252.2 tok/s`** Python code, **`427.3 tok/s`** peak); **`15.3–15.6 ms/step` at 113K** (**`467.3 tok/s`** peak, flat +1.2 ms across 113K!) | `18.5 ms/step` short (`~169 tok/s`), `~30+ ms/step` at 111K |
-> | **Quality & Tool-Calling Verification** | **10/10 PASS** (arithmetic, algebra, CN logic, strict JSON, executable Python, bug-finding, 16K needle, weather tool-call) | 6/6 ops tool-calling PASS |
-> | **32K Cross-Restart NVMe SSD KV Cache** | **TTFT `0.977s`** (`29,952 / 32,197` ≈ **93%** SSD hit after full `docker restart`, exact recall) | Cold TTFT `7.285s` (**7.5×** speedup) |
 
 This repository maintains the SM75 patches, FlashQLA extension, launcher,
 and hardware profiles.

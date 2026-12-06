@@ -12,6 +12,7 @@ GPU_DEVICES="${GPU_DEVICES:-0,1}"
 HOST="${HOST:-0.0.0.0}"
 PORT="${PORT:-8000}"
 SERVED_MODEL_NAME="${SERVED_MODEL_NAME:-qwen4-35b}"
+GPU_MEM_UTIL="${GPU_MEM_UTIL:-0.92}"
 
 MODELS_ROOT="${MODELS_ROOT:-/mnt/docker/models}"
 W4A16_MODEL_DIR="${W4A16_MODEL_DIR:-$PWD/w4a16_model}"
@@ -82,7 +83,7 @@ docker run -d \
   --dtype half \
   --tensor-parallel-size 2 \
   --generation-config auto \
-  --gpu-memory-utilization 0.96 \
+  --gpu-memory-utilization "$GPU_MEM_UTIL" \
   --max-model-len 262144 \
   --enable-chunked-prefill \
   --max-num-seqs 3 \

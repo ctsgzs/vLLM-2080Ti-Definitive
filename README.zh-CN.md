@@ -1,9 +1,46 @@
 <!-- markdownlint-disable MD001 MD041 -->
 # ⚡ vLLM 2080 Ti Definitive Edition
 
-![vLLM 2080 Ti Definitive Edition 题图](docs/assets/vllm-2080ti-definitive-title.jpeg)
-
 语言：[English](README.md) | 简体中文
+
+## 🏆 双 RTX 2080 Ti（2018 图灵 SM75）× Qwen4-35B-A3B 实测成绩单（`ctsgzs` Fork）
+
+> **113K 冷预填 `6,109 tok/s` · 单步解码 `14.1 ms`（113K 峰值 `467 tok/s`，跨越 113K 仅增 `1.2 ms`！）· 最高 `104 万` 纯 GPU KV Cache · `10.73 GiB` 常驻内存 NF4 PLE · 跨重启 NVMe 硬盘 KV 持久化**
+
+*实测环境：2× RTX 2080 Ti 22GB（SM75，NVLink NV2，250W）· 模型：`Qwen4-35B-A3B-W4A16` + `W8Dense-FP8-Full` + `10.73 GiB NF4-g32` 共享 `mmap` 常驻内存 PLE + DFlash2（`k=7`）· 基于 [`weicj/vLLM-2080Ti-Definitive`](https://github.com/weicj/vLLM-2080Ti-Definitive)（`v0.3.4` / vLLM `v0.34.0`）*
+
+| 测试项 | 本 Fork 优化后（Wave 3 `v0.3.4-qwen4-wave3`） | 优化前基线 | 提升幅度 |
+| :--- | :--- | :--- | :--- |
+| **高熵冷预填（0% 缓存，4K → 56K → 113K）** | **`6,049` / `6,265` / `6,109 tok/s`**（113K 首字仅 **`18.51s`**） | `1,795`（16K）/ `3,580 tok/s`（111K FP8 读盘） | **+71% – 3.4×** |
+| **短上下文解码（`41–49 tok`）** | **`14.1–14.4 ms/步`** · 写 Python 代码 **`252.2 tok/s`** · 峰值 **`427.3 tok/s`** | `18.5 ms/步`（`~169 tok/s`） | **单步延迟 -23.8%** |
+| **113K 超长上下文解码（`113,101 tok`）** | **`15.3–15.6 ms/步`** · 峰值 **`467.3 tok/s`**（较 41 tok 仅 **`+1.2 ms`**！） | `~30+ ms/步`（`~110 tok/s`） | **提速 ~2.0×** |
+| **248K 极限长文解码（`247,652 tok`）** | 写 Python LRU Cache **`175.2 tok/s`** | — | 贴近 262K 依旧丝滑 |
+| **纯 GPU FP8 KV Cache 容量** | 稳定档 **`925,017 tok`**（`3.53× 262K` @ `util=0.92`，**每卡预留 `1.7 GiB` 安全显存**；极限档 @ `0.96` 达 **`1,040,227 tok`** / `3.97× 262K`） | `888K tok`（`3.39× 262K` @ `0.96`） | **显存多抠 1.1 GiB/卡** |
+| **10 题综合质检与工具调用** | **10/10 全过**（多步算术、应用题、中文逻辑、严格 JSON、可执行 Python、二分查错、16K 大海捞针、天气工具调用） | 6/6 网安工具调用全过 | **精度零跌落** |
+| **32K 跨容器重启 NVMe 硬盘 KV 缓存** | **首字延迟 TTFT `0.977s`**（`docker restart` 后 SSD 命中 **93%**，精确召回） | 冷启动 TTFT `7.285s` | **首字提速 7.5×** |
+
+<details>
+<summary><strong>🔧 本 Fork 核心 SM75 算子与系统级优化清单</strong></summary>
+
+1. **图灵原生 PTX `m16n8k8` QSA 三件套（`docker/sm75/qwen4/qsa_sm75_sparse.cu`，全 0 溢出）**：
+   - QSA 稀疏 Prefill：`5.105 → 2.444 ms`（**`2.09×`**，共享内存 `30.3 → 11.1 KiB`，`cos=1.0000000`）
+   - QSA 稀疏 Decode Split-K（`NUM_SPLITS=8`，原生支持 CUDA Graph）：`177.2 → 50.0 µs`（**`3.54×`**，`cos=0.9999999`）
+   - 常驻网格 QSA Indexer Decode（42 寄存器 + 合并行写回）：111K 耗时 `194.5 → 29.9 µs`（**`6.51×`**，`max_err=1e-6`）
+2. **修复 vLLM 上游 Triton 3D 滑动窗口 Split-K 饥饿 Bug（`sm75-qsa-ple-opt.patch`）**：
+   - 修复 DFlash2 在长上下文按全文而非 `sliding_window=2048` 切分导致的单块串行卡死 + SM75 2-warp 调优：32K+ 单层 `643.5 → 70.7 µs`（**`9.1×`**，单步直省 `2.87 ms`）
+3. **256-CTA `LDG.128` 向量化 FlashQLA GDN 预填内核（`tools/flashqla_sm75_patches/gdn_forward.cu`）**：
+   - `3.619 → 1.114 ms`（**`3.25×`**，0 溢出，54 寄存器，`max_diff=2e-6`）
+4. **`10.73 GiB NF4-g32` 共享 `mmap` 常驻内存 PLE（`tools/qwen4-sm75/quantize_ple_nf4.py`）**：
+   - 20 GiB FP8 PLE 压缩至 `10.73 GiB` 双卡零拷贝共享内存（`avg_cos=0.9962`，Triton GPU 解码仅 `0.033 ms`）
+5. **离线 CPU FP8 W8A16 Marlin 稠密层 + `lm_head` + HyperConnection-Up 瘦身（`tools/qwen4-sm75/quantize_dense_w8a16.py`）**：
+   - 342 个稠密张量 `3.91 → 1.96 GiB`（`min_cos=0.9996`，本机 CPU 47 秒直出，无需校准卡）
+6. **完整复现文档**：详见 **[双 2080 Ti Qwen4 优化与硬盘 KV 缓存复现指南](docs/QWEN4_SM75_OPTIMIZATION.zh-CN.md)**（[English](docs/QWEN4_SM75_OPTIMIZATION.md)）。
+
+</details>
+
+---
+
+![vLLM 2080 Ti Definitive Edition 题图](docs/assets/vllm-2080ti-definitive-title.jpeg)
 
 面向双 RTX 2080 Ti 及其他 SM75 GPU 的 vLLM 专用推理运行时，包括 Tesla
 T10/T40/T4、TITAN RTX 和 Quadro RTX 6000/8000。
@@ -19,18 +56,6 @@ profile 和验证资料。它基于上游 vLLM。再发布派生版本时必须�
 
 当前版本为 `v0.3.4`，分支为 `0.3.x`，基于官方 vLLM Docker 镜像
 `vllm/vllm-openai:v0.34.0`。 [上游发行版](https://github.com/vllm-project/vllm/releases/tag/v0.34.0)
-
-> **本 Fork 增强说明（`ctsgzs/vLLM-2080Ti-Definitive`，基于 [`weicj/vLLM-2080Ti-Definitive`](https://github.com/weicj/vLLM-2080Ti-Definitive)）**：
-> 新增原生 SM75 PTX `m16n8k8` QSA 预填、Split-K 解码（3.54×）与常驻网格 QSA Indexer 解码（111K 提速 6.51×）三大 0 溢出内核（`qsa_sm75_sparse.cu`）、修复上游 Triton 滑动窗口 3D Split-K 饥饿 Bug（DFlash2 32K+ 提速 9.1×，`643.5 → 70.7 µs`）、256-CTA `LDG.128` 向量化 FlashQLA GDN 预填内核（`gdn_forward.cu`，3.25×）、**`10.73 GiB NF4-g32` 共享 `mmap` 常驻内存 PLE 词表**（`cos=0.9962`、`0.033 ms` GPU 反量化）、离线 **FP8 W8A16 Marlin 稠密层 + `lm_head` + HyperConnection-Up 瘦身工具**（`tools/qwen4-sm75/quantize_dense_w8a16.py`，`min_cos=0.9996`，显存 KV 突破 **104 万 tokens**），以及跨重启 NVMe 硬盘 KV 缓存持久化方案。详见 **[双 2080 Ti Qwen4 优化与硬盘 KV 缓存复现指南](docs/QWEN4_SM75_OPTIMIZATION.zh-CN.md)**（[English](docs/QWEN4_SM75_OPTIMIZATION.md)）。
->
-> **本 Fork 实测成绩** *（2× RTX 2080 Ti 22GB，TP=2，250W，`Qwen4-35B-A3B-W4A16` + `W8Dense-FP8-Full` + `NF4-g32` PLE `10.73 GiB` 常驻内存，FP8 KV **`1,040,227` tokens / `3.97× 262K`**，DFlash2 `k=7`，`flashqla_legacy`）*：
->
-> | 测试项 | 优化后 SM75（本 Fork，Wave 3 `opt8` 里程碑） | 优化前基线 |
-> | :--- | :--- | :--- |
-> | **高熵长上下文冷预填（4K–113K，0% 缓存）** | **6,049 / 6,265 / 6,109 tok/s**（4K / 56K / 113K；113K 首字 `18.51s`） | 1,795 tok/s（16K）/ 3,580 tok/s（111K FP8 读盘） |
-> | **单流逐字解码（Decode）单步耗时与吞吐** | 短文 **`14.1–14.4 ms/步`**（真实写代码 **`252.2 tok/s`**，峰值 **`427.3 tok/s`**）；**113K 上下文 `15.3–15.6 ms/步`**（峰值 **`467.3 tok/s`**，跨越 113K 仅增 1.2ms！） | 短文 `18.5 ms/步`（`~169 tok/s`），111K 跌至 `~30+ ms/步` |
-> | **10 题综合质检与工具调用** | **10/10 全过**（多步算术、应用题、中文逻辑、严格 JSON、Python 可执行代码、二分查错、16K 大海捞针、天气工具调用） | 6/6 网安工具调用全过 |
-> | **32K 跨容器重启 NVMe 硬盘 KV 缓存** | **首字延迟 TTFT `0.977s`**（`docker restart` 后 SSD 命中 `29,952 / 32,197` ≈ **93%**，口令准确找回） | 冷请求 TTFT `7.285s`（**提速 7.5×**） |
 
 仓库维护 SM75 补丁、FlashQLA 扩展、启动脚本和硬件 profile。
 
