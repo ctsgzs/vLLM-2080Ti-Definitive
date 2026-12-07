@@ -2,7 +2,9 @@
 # Launch Qwen4-35B-A3B-W4A16-FP8PLE on dual RTX 2080 Ti (22GB SM75) with:
 #   - SM75 WMMA QSA Sparse Attention + cuBLAS Indexer + 8-thread PLE SSD prefetch
 #   - DFlash2 speculative decoding (7 draft tokens)
-#   - 3x256K FP8 KV Cache (~889K tokens)
+#   - Wave 3: 3x256K FP8 KV Cache (~925K tokens @ util=0.92)
+#   - Wave 4 (opt-in Q4BMS_KV=1 INDEXER_FP8=1): Native 1M context (~1.97M KV tokens @ util=0.92,
+#     4x256K / 2x512K / 1x1M concurrent) with format-isolated NVMe SSD KV tier
 #   - Optional persistent NVMe SSD Disk KV Cache (OffloadingConnector + TieringOffloadingSpec)
 set -euo pipefail
 
@@ -13,6 +15,19 @@ HOST="${HOST:-0.0.0.0}"
 PORT="${PORT:-8000}"
 SERVED_MODEL_NAME="${SERVED_MODEL_NAME:-qwen4-35b}"
 GPU_MEM_UTIL="${GPU_MEM_UTIL:-0.92}"
+
+# Wave 4 SM75 Q4-BMS KV Cache & FP8 QSA Indexer toggles (set to 1 for native 1M @ util=0.92)
+Q4BMS_KV="${Q4BMS_KV:-0}"
+INDEXER_FP8="${INDEXER_FP8:-0}"
+if [[ "$Q4BMS_KV" == "1" ]]; then
+  DEFAULT_MAX_MODEL_LEN=1048576
+  DEFAULT_MAX_NUM_SEQS=4
+else
+  DEFAULT_MAX_MODEL_LEN=262144
+  DEFAULT_MAX_NUM_SEQS=3
+fi
+MAX_MODEL_LEN="${MAX_MODEL_LEN:-$DEFAULT_MAX_MODEL_LEN}"
+MAX_NUM_SEQS="${MAX_NUM_SEQS:-$DEFAULT_MAX_NUM_SEQS}"
 
 MODELS_ROOT="${MODELS_ROOT:-/mnt/docker/models}"
 W4A16_MODEL_DIR="${W4A16_MODEL_DIR:-$PWD/w4a16_model}"
@@ -26,12 +41,29 @@ PLE_NF4_WARMUP="${PLE_NF4_WARMUP:-1}"
 # Set ENABLE_DISK_KV_CACHE=0 to disable NVMe SSD KV persistence
 ENABLE_DISK_KV_CACHE="${ENABLE_DISK_KV_CACHE:-1}"
 KV_CACHE_DIR="${KV_CACHE_DIR:-/mnt/docker/qwen4-kv-cache}"
+# Format-versioned SSD subdirectory prevents cross-format reuse between FP8 and Wave 4 Q4-BMS
+if [[ "$Q4BMS_KV" == "1" && "$INDEXER_FP8" == "1" ]]; then
+  KV_FORMAT_SUBDIR="${KV_FORMAT_SUBDIR:-tier0-q4bms-v1-idx8}"
+elif [[ "$Q4BMS_KV" == "1" ]]; then
+  KV_FORMAT_SUBDIR="${KV_FORMAT_SUBDIR:-tier0-q4bms-v1-idx16}"
+elif [[ "$INDEXER_FP8" == "1" ]]; then
+  KV_FORMAT_SUBDIR="${KV_FORMAT_SUBDIR:-tier0-fp8-idx8}"
+else
+  KV_FORMAT_SUBDIR="${KV_FORMAT_SUBDIR:-tier0}"
+fi
 # Keep CPU staging ring modest (512 MiB) so Linux page cache keeps the PLE table resident
 KV_CPU_STAGING_BYTES="${KV_CPU_STAGING_BYTES:-536870912}"
 
 mkdir -p "$CACHE_ROOT"
 EXTRA_DOCKER_ARGS=()
 EXTRA_VLLM_ARGS=()
+
+if [[ "$Q4BMS_KV" == "1" ]]; then
+  EXTRA_DOCKER_ARGS+=(-e "VLLM_QWEN4_Q4BMS_KV=1")
+fi
+if [[ "$INDEXER_FP8" == "1" ]]; then
+  EXTRA_DOCKER_ARGS+=(-e "VLLM_QWEN4_INDEXER_FP8=1")
+fi
 
 if [[ -n "$PLE_NF4_PATH" ]]; then
   EXTRA_DOCKER_ARGS+=(
@@ -41,15 +73,15 @@ if [[ -n "$PLE_NF4_PATH" ]]; then
 fi
 
 if [[ "$ENABLE_DISK_KV_CACHE" == "1" ]]; then
-  mkdir -p "$KV_CACHE_DIR"
+  mkdir -p "$KV_CACHE_DIR/$KV_FORMAT_SUBDIR"
   EXTRA_DOCKER_ARGS+=(
     -e PYTHONHASHSEED=0
     -v "$KV_CACHE_DIR:/kv-cache"
   )
   # Note: FileSystemTierManager creates <root_dir>/<model_hash>_r<rank>.
-  # Placing root_dir under /kv-cache/tier0 keeps all rank dirs inside the mounted volume.
+  # Format-versioned root_dir isolates FP8 vs Wave 4 Q4-BMS / FP8-Indexer layouts on SSD.
   EXTRA_VLLM_ARGS+=(
-    --kv-transfer-config "{\"kv_connector\":\"OffloadingConnector\",\"kv_role\":\"kv_both\",\"kv_connector_extra_config\":{\"spec_name\":\"TieringOffloadingSpec\",\"cpu_bytes_to_use\":${KV_CPU_STAGING_BYTES},\"secondary_tiers\":[{\"type\":\"fs\",\"root_dir\":\"/kv-cache/tier0\",\"n_read_threads\":8,\"n_write_threads\":8}]}}"
+    --kv-transfer-config "{\"kv_connector\":\"OffloadingConnector\",\"kv_role\":\"kv_both\",\"kv_connector_extra_config\":{\"spec_name\":\"TieringOffloadingSpec\",\"cpu_bytes_to_use\":${KV_CPU_STAGING_BYTES},\"secondary_tiers\":[{\"type\":\"fs\",\"root_dir\":\"/kv-cache/${KV_FORMAT_SUBDIR}\",\"n_read_threads\":8,\"n_write_threads\":8}]}}"
   )
 fi
 
@@ -84,9 +116,9 @@ docker run -d \
   --tensor-parallel-size 2 \
   --generation-config auto \
   --gpu-memory-utilization "$GPU_MEM_UTIL" \
-  --max-model-len 262144 \
+  --max-model-len "$MAX_MODEL_LEN" \
   --enable-chunked-prefill \
-  --max-num-seqs 3 \
+  --max-num-seqs "$MAX_NUM_SEQS" \
   --max-num-batched-tokens 4096 \
   --long-prefill-token-threshold 4096 \
   --trust-remote-code \
@@ -112,4 +144,4 @@ docker run -d \
   --compilation-config '{"mode":0,"cudagraph_mode":"FULL_DECODE_ONLY"}' \
   "${EXTRA_VLLM_ARGS[@]}"
 
-echo "Started container $CONTAINER_NAME (ENABLE_DISK_KV_CACHE=$ENABLE_DISK_KV_CACHE)"
+echo "Started container $CONTAINER_NAME (Q4BMS_KV=$Q4BMS_KV, INDEXER_FP8=$INDEXER_FP8, MAX_MODEL_LEN=$MAX_MODEL_LEN, MAX_NUM_SEQS=$MAX_NUM_SEQS, ENABLE_DISK_KV_CACHE=$ENABLE_DISK_KV_CACHE, KV_FORMAT_SUBDIR=$KV_FORMAT_SUBDIR)"
