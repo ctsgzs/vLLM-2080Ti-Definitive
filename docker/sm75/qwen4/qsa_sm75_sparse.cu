@@ -1091,6 +1091,29 @@ __global__ __launch_bounds__(64, 8) void qsa_q4bms_encode_prefill_kernel(
         float v2 = __low2float(h23), v3 = __high2float(h23);
         rht128_fwd_warp(v0, v1, v2, v3, lane);
 
+        // Preserve an already-sealed BMS16 sub-block's shared mean on partial
+        // overwrite so untouched earlier tokens keep their exact reconstruction.
+        // Only reset to m=0 when sub_t == 0 of this sub-block is being written
+        // in this launch (fresh sub-block or recycled page with stale ms_h).
+        const int64_t sb_slot0 = slot - sub_t;
+        const int scan_idx = tok_idx - 16 + lane;
+        const bool lane_resets_sb =
+            (scan_idx >= 0 && scan_idx < num_tokens) &&
+            (slot_mapping_ptr[scan_idx] == sb_slot0);
+        const bool batch_resets_sb = (sub_t == 0) || __any_sync(0xffffffffu, lane_resets_sb);
+        if (!batch_resets_sb) {
+            half ms_h = *reinterpret_cast<const half*>(sb_ptr + Q4BMS_OFF_MSCL + half_id * 2);
+            float ms = __half2float(ms_h);
+            if (ms > 0.0f) {
+                uint16_t mb = *reinterpret_cast<const uint16_t*>(
+                    sb_ptr + Q4BMS_OFF_MEAN + half_id * 64 + lane * 2);
+                v0 -= static_cast<float>(static_cast<int>(mb & 0xFu) - 8) * ms;
+                v1 -= static_cast<float>(static_cast<int>((mb >> 4) & 0xFu) - 8) * ms;
+                v2 -= static_cast<float>(static_cast<int>((mb >> 8) & 0xFu) - 8) * ms;
+                v3 -= static_cast<float>(static_cast<int>((mb >> 12) & 0xFu) - 8) * ms;
+            }
+        }
+
         float sq = v0 * v0 + v1 * v1 + v2 * v2 + v3 * v3;
         #pragma unroll
         for (int mask = 16; mask >= 1; mask >>= 1) {
@@ -1109,8 +1132,11 @@ __global__ __launch_bounds__(64, 8) void qsa_q4bms_encode_prefill_kernel(
         *reinterpret_cast<uint16_t*>(sb_ptr + sub_t * 128 + half_id * 64 + lane * 2) = pack;
         if (lane == 0) {
             *reinterpret_cast<half*>(sb_ptr + Q4BMS_OFF_TSCL + sub_t * 4 + half_id * 2) = sc_h;
-            // Ensure unsealed sub-block has m=0 (safe even on speculative overwrite!)
-            *reinterpret_cast<half*>(sb_ptr + Q4BMS_OFF_MSCL + half_id * 2) = __float2half(0.0f);
+            // Only sub_t == 0 clears ms_h (deterministic single writer on fresh/recycled
+            // sub-block; never clobbers shared mean of an already-sealed sub-block).
+            if (sub_t == 0) {
+                *reinterpret_cast<half*>(sb_ptr + Q4BMS_OFF_MSCL + half_id * 2) = __float2half(0.0f);
+            }
         }
     }
 }
@@ -1125,6 +1151,7 @@ __global__ __launch_bounds__(128, 4) void qsa_q4bms_encode_decode_kernel(
     int64_t stride_in_tok,
     int64_t stride_cache_block,
     int64_t stride_cache_tok,
+    int num_tokens,
     int page_size
 ) {
     const int tok_idx = blockIdx.x;
@@ -1156,6 +1183,27 @@ __global__ __launch_bounds__(128, 4) void qsa_q4bms_encode_decode_kernel(
     float v2 = __low2float(h23), v3 = __high2float(h23);
     rht128_fwd_warp(v0, v1, v2, v3, lane);
 
+    // Since N <= 32, a single 32-lane warp scan checks every token in this launch.
+    // If any CTA writes sub_t == 0 of this sub-block (fresh/recycled page), all
+    // CTAs in this sub-block encode with m=0 and only sub_t == 0 zeroes ms_h.
+    // Otherwise (partial overwrite of an existing sub-block), preserve any
+    // non-zero sealed BMS16 mean and encode the residual (v - mh).
+    const int64_t sb_slot0 = slot - sub_t;
+    const bool lane_resets_sb = (lane < num_tokens) && (slot_mapping_ptr[lane] == sb_slot0);
+    const bool batch_resets_sb = (sub_t == 0) || __any_sync(0xffffffffu, lane_resets_sb);
+    if (!batch_resets_sb) {
+        half ms_h = *reinterpret_cast<const half*>(sb_ptr + Q4BMS_OFF_MSCL + half_id * 2);
+        float ms = __half2float(ms_h);
+        if (ms > 0.0f) {
+            uint16_t mb = *reinterpret_cast<const uint16_t*>(
+                sb_ptr + Q4BMS_OFF_MEAN + half_id * 64 + lane * 2);
+            v0 -= static_cast<float>(static_cast<int>(mb & 0xFu) - 8) * ms;
+            v1 -= static_cast<float>(static_cast<int>((mb >> 4) & 0xFu) - 8) * ms;
+            v2 -= static_cast<float>(static_cast<int>((mb >> 8) & 0xFu) - 8) * ms;
+            v3 -= static_cast<float>(static_cast<int>((mb >> 12) & 0xFu) - 8) * ms;
+        }
+    }
+
     float sq = v0 * v0 + v1 * v1 + v2 * v2 + v3 * v3;
     #pragma unroll
     for (int mask = 16; mask >= 1; mask >>= 1) {
@@ -1174,7 +1222,9 @@ __global__ __launch_bounds__(128, 4) void qsa_q4bms_encode_decode_kernel(
     *reinterpret_cast<uint16_t*>(sb_ptr + sub_t * 128 + half_id * 64 + lane * 2) = pack;
     if (lane == 0) {
         *reinterpret_cast<half*>(sb_ptr + Q4BMS_OFF_TSCL + sub_t * 4 + half_id * 2) = sc_h;
-        *reinterpret_cast<half*>(sb_ptr + Q4BMS_OFF_MSCL + half_id * 2) = __float2half(0.0f);
+        if (sub_t == 0) {
+            *reinterpret_cast<half*>(sb_ptr + Q4BMS_OFF_MSCL + half_id * 2) = __float2half(0.0f);
+        }
     }
 }
 
@@ -2427,6 +2477,8 @@ void qsa_q4bms_encode_sm75(
     TORCH_CHECK(kv_cache.stride(1) == Q4BMS_KV_TOK_BYTES, "kv_cache token stride must be contiguous 288 bytes");
 
     const int page_size = static_cast<int>(kv_cache.size(1));
+    TORCH_CHECK((page_size & 15) == 0,
+                "Q4-BMS requires page_size to be a multiple of 16, got ", page_size);
     cudaStream_t stream = c10::cuda::getCurrentCUDAStream(key.get_device()).stream();
     if (num_tokens <= 32) {
         qsa_q4bms_encode_decode_kernel<<<num_tokens, 128, 0, stream>>>(
@@ -2437,6 +2489,7 @@ void qsa_q4bms_encode_sm75(
             key.stride(0),
             kv_cache.stride(0),
             kv_cache.stride(1),
+            num_tokens,
             page_size
         );
     } else {
