@@ -2,6 +2,13 @@
 
 This changelog tracks releases of vLLM 2080 Ti Definitive Edition separately from upstream vLLM releases.
 
+## v0.3.4-qwen4-wave4 (`ctsgzs` Fork)
+
+- Adds clean-room SM75 PTX **Q4-BMS KV Cache** (`RHT128 + 16-token INT4 Block-Mean Subtraction + NF4-g128`, `288 B/tok`, 16B aligned, 0 register spill) and **Unscaled FP8 E4M3 QSA Indexer** (`32 B/tok`) for Qwen4-35B-A3B (`VLLM_QWEN4_Q4BMS_KV=1`, `VLLM_QWEN4_INDEXER_FP8=1`, default `0`).
+- Expands Dual RTX 2080 Ti 22GB (`util=0.92`, DFlash2 `k=7`) GPU KV cache capacity by **2.12×** (`925,017 -> 1,965,211` tokens, `1.87× 1,048,576`), verified live on `1×1M`, `4×256K`, and `2×512K` concurrent workloads with `>1.0 GiB/GPU` free VRAM headroom.
+- Improves end-to-end 113K decode throughput by `+9.4%` (`197.5 -> 216.1 tok/s` with DFlash2 ON; `+0.7%–0.9%` with DFlash2 OFF) and halves 32K cross-restart NVMe SSD warm TTFT (`0.977s -> 0.532s`, `99.23%` hit) via format-isolated `tier0-q4bms-v1-idx8` storage.
+- Preserves quality against Wave 3 FP8: `17/17 × 3` byte-identical PR #1 outbox JSON up to `174K`, `3/3` OpenAI tool calling up to `173K`, `3/3` 6-hop reasoning up to `256K`, and teacher-forced `96.65%` Top-1 agreement (`mean_KL=0.0305`, `ΔPPL=-0.038`) at `173K`.
+
 ## v0.3.4
 
 - Tunes Qwen4 35B-A3B sparse index selection for SM75. Long prefill

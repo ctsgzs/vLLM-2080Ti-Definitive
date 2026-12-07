@@ -5,36 +5,41 @@ Language: English | [简体中文](README.zh-CN.md)
 
 ## 🏆 Dual RTX 2080 Ti (2018 Turing SM75) × Qwen4-35B-A3B Headline Results (`ctsgzs` Fork)
 
-> **6,109 tok/s Cold Prefill at 113K · 14.1 ms/step Decode (Up to 467 tok/s at 113K, Flat +1.2 ms Across 113K!) · Up to 1.04M GPU KV Tokens · 10.73 GiB RAM-Resident NF4 PLE · Cross-Restart NVMe SSD KV Cache**
+> **Wave 4 Native 1M Context (`1,965,211` GPU KV @ `util=0.92`, `1.87× 1M`, `4×256K` / `2×512K` Concurrent) · `113K` Decode `216.1 tok/s` (`+9.4%` vs FP8) · `5,934 tok/s` Cold Prefill at `113K` · `0.532s` Cross-Restart NVMe SSD TTFT (`99.23%` Hit) · `17/17 × 3` Byte-Identical Long-Context Rules**
 
-*Hardware: 2× RTX 2080 Ti 22GB (SM75, NVLink NV2, 250W) · Model: `Qwen4-35B-A3B-W4A16` + `W8Dense-FP8-Full` + `NF4-g32` PLE (`10.73 GiB` shared-`mmap` RAM-resident) + DFlash2 (`k=7`) · Based on [`weicj/vLLM-2080Ti-Definitive`](https://github.com/weicj/vLLM-2080Ti-Definitive) (`v0.3.4` / vLLM `v0.34.0`)*
+*Hardware: 2× RTX 2080 Ti 22GB (SM75, NVLink NV2, 250W) · Model: `Qwen4-35B-A3B-W4A16` + `W8Dense-FP8-Full` + `NF4-g32` PLE (`10.73 GiB` shared-`mmap` RAM-resident) + DFlash2 (`k=7`) · Wave 4 SM75 Clean-Room `Q4-BMS` KV (`288 B/tok`) + `FP8 E4M3` QSA Indexer (`32 B/tok`) · Based on [`weicj/vLLM-2080Ti-Definitive`](https://github.com/weicj/vLLM-2080Ti-Definitive) (`v0.3.4` / vLLM `v0.34.0`)*
 
-| Benchmark | This Fork (Wave 3 `v0.3.4-qwen4-wave3`) | Pre-Opt Baseline | Gain |
+| Benchmark | **Wave 4 (`Q4-BMS` + `FP8 Indexer`, `util=0.92`)** | Wave 3 Baseline (`FP8 KV`, `util=0.92`) | Gain |
 | :--- | :--- | :--- | :--- |
-| **Cold Prefill (0% cache, 4K → 56K → 113K)** | **`6,049` / `6,265` / `6,109 tok/s`** (`113K` TTFT **`18.51s`**) | `1,795` (16K) / `3,580 tok/s` (111K FP8-SSD) | **+71% – 3.4×** |
-| **Short-Context Decode (`41–49 tok`)** | **`14.1–14.4 ms/step`** · Python Code **`252.2 tok/s`** · Peak **`427.3 tok/s`** | `18.5 ms/step` (`~169 tok/s`) | **-23.8% latency** |
-| **113K Long-Context Decode (`113,101 tok`)** | **`15.3–15.6 ms/step`** · Peak **`467.3 tok/s`** (only **`+1.2 ms`** vs 41 tok!) | `~30+ ms/step` (`~110 tok/s`) | **~2.0× faster** |
-| **248K Extreme-Context Decode (`247,652 tok`)** | Python LRU Code **`175.2 tok/s`** | — | Flat near 262K |
-| **Pure GPU FP8 KV Cache Capacity** | **`925,017 tok`** (`3.53× 262K` @ `util=0.92`, **`1.7 GiB` VRAM headroom/card**; up to **`1,040,227 tok`** / `3.97× 262K` @ `0.96`) | `888K tok` (`3.39× 262K` @ `0.96`) | **+152K KV / +1.1 GiB/GPU** |
-| **10-Task Quality & Tool-Calling Suite** | **10/10 PASS** (exact math, algebra, CN logic, strict JSON, exec Python, bug-finding, 16K needle, weather tool-call) | 6/6 ops tool-calling PASS | **0 quality drop** |
-| **32K Cross-Restart NVMe SSD KV Cache** | **TTFT `0.977s`** (`93%` SSD hit after `docker restart`, exact recall) | Cold TTFT `7.285s` | **7.5× faster TTFT** |
+| **Pure GPU KV Cache Capacity (`DFlash2 k=7`)** | **`1,965,211 tok`** (**`1.87× 1M`**, `3.28× 512K`, `5.23× 256K`; `>1.0 GiB` free VRAM/GPU post-1M!) | `925,017 tok` (`3.53× 262K`; `0.88× 1M` OOM) | **`2.12×` KV capacity** |
+| **Native 1M Single-Request (`999,897 tok`, `0%` hit)** | **Cold TTFT `293.54s` (`3,406 tok/s`)** · Decode `135.9 tok/s` · **3/3 exact needles** | Cannot fit at `util=0.92` | **Native 1M unlocked** |
+| **Real-Load Concurrency (`4×256K` & `2×512K`)** | **`4×256K` (`980K`)**: `198.1s`, `4,946 tok/s`, **12/12 recall** · **`2×512K` (`980K`)**: `224.2s`, `4,370 tok/s`, **6/6 recall** | Max `3×262K` | **True `4×256K` / `2×512K`** |
+| **Cold Prefill (`0%` cache, `56K` → `113K`)** | **`6,204` / `5,934 tok/s`** (`113K` TTFT **`18.97s`**, `-3.08%`) | `6,265` / `6,123 tok/s` (`113K` TTFT `18.38s`) | Within `<5%` budget |
+| **Paired Decode (`DFlash2 k=7` ON, same prompts)** | **Python LRU `227.3 tok/s`** · **Synth `381.0 tok/s`** · **`113K` Code `216.1 tok/s`** | Python `224.7` · Synth `356.6` · `113K` `197.5 tok/s` | **`+1.1%` / `+6.8%` / `+9.4%`** |
+| **Pure Target Decode (`DFlash2` OFF)** | **Python `92.85 tok/s` (`10.77 ms`)** · **`113K` `87.25 tok/s` (`11.46 ms`)** | Python `92.20` (`10.85 ms`) · `113K` `86.47` (`11.57 ms`) | **`+0.7%` – `+0.9%` faster** |
+| **Quality A/B (`DFlash2` OFF, Strict Single-Var)** | **PR #1 17-Assert (`2K/50K/174K`): `17/17 × 3` (100% byte-identical!)** · Tool-Call `3/3` (`173K`) · 6-Hop `3/3` (`256K`) · Code Bugfix `2/2` (`128K`) · **TF `173K`: PPL `4.39` (`-0.038`), Top-1 `96.65%`, KL `0.0305`** | FP8 Baseline (`17/17 × 3`, Tool `3/3`, 6-Hop `3/3`, PPL `4.43`) | **Parity with FP8** |
+| **32K Cross-Restart NVMe SSD KV Cache** | **Warm TTFT `0.532s`** (`99.23%` hit after `docker restart`, exact recall, format-isolated `tier0-q4bms-v1-idx8`) | `0.977s` (`93%` hit; cold `5.91s`) | **`11.1×` vs cold / `1.84×` vs W3** |
 
 <details>
-<summary><strong>🔧 Key SM75 Kernel & Systems Optimizations Included in This Fork</strong></summary>
+<summary><strong>🔧 Key SM75 Kernel & Systems Optimizations Included in This Fork (Wave 1–4)</strong></summary>
 
-1. **Native SM75 PTX `m16n8k8` QSA Suite (`docker/sm75/qwen4/qsa_sm75_sparse.cu`, 0 spill)**:
+1. **Wave 4 Clean-Room SM75 PTX `Q4-BMS` KV Cache & `FP8 E4M3` QSA Indexer (`qsa_sm75_sparse.cu`, `wave4-q4bms-kv.patch`, 0 spill)**:
+   - Main QSA K/V (`288 B/tok`, 16B aligned `BLNHC`): `RHT128 + 16-tok INT4 Block-Mean Subtraction + NF4-g128` (`OutCos=0.99924` on real Qwen4 tensors); prefill encode `26.5 µs/layer` (`0` bank conflicts), decode Split-K `55.7 µs` (`-40%` DRAM BW via `ncu`), fused inverse RHT128 merge `6.3 µs` (`0` bank conflicts).
+   - Unscaled `FP8 E4M3` QSA Indexer (`32 B/tok`, bit-exact vs `torch.float8_e4m3fn`, `<0.012%` top-2048 mass delta): `111K` decode `24.2 → 15.7 µs` (`1.53×`), `1M` `186.0 → 142.7 µs` (`1.30×`) — yielding net faster end-to-end decode than FP8!
+   - Opt-in via `Q4BMS_KV=1 INDEXER_FP8=1` (default `0` preserves Wave 3 FP8); automatic format-isolated NVMe SSD subdirs (`tier0-q4bms-v1-idx8` vs `tier0`).
+2. **Native SM75 PTX `m16n8k8` QSA Suite (`docker/sm75/qwen4/qsa_sm75_sparse.cu`, 0 spill)**:
    - QSA Sparse Prefill: `5.105 → 2.444 ms` (**`2.09×`**, smem `30.3 → 11.1 KiB`, `cos=1.0000000`)
    - QSA Sparse Decode Split-K (`NUM_SPLITS=8`, CUDA-Graph safe): `177.2 → 50.0 µs` (**`3.54×`**, `cos=0.9999999`)
    - Persistent QSA Indexer Decode (`42` regs, coalesced row-major store): `194.5 → 29.9 µs` at 111K (**`6.51×`**, `max_err=1e-6`)
-2. **Upstream Triton 3D Sliding-Window Split-K Starvation Bugfix (`sm75-qsa-ple-opt.patch`)**:
+3. **Upstream Triton 3D Sliding-Window Split-K Starvation Bugfix (`sm75-qsa-ple-opt.patch`)**:
    - Fixes DFlash2 SWA 3D split-K dividing `seq_len` instead of `sliding_window=2048` + SM75 2-warp launch: `643.5 → 70.7 µs` at 32K+ (**`9.1×`**, saving `2.87 ms/step`)
-3. **256-CTA `LDG.128` FlashQLA GDN Prefill Kernel (`tools/flashqla_sm75_patches/gdn_forward.cu`)**:
+4. **256-CTA `LDG.128` FlashQLA GDN Prefill Kernel (`tools/flashqla_sm75_patches/gdn_forward.cu`)**:
    - `3.619 → 1.114 ms` (**`3.25×`**, 0 spill, 54 regs, `max_diff=2e-6`)
-4. **10.73 GiB NF4-g32 Shared-`mmap` RAM-Resident PLE (`tools/qwen4-sm75/quantize_ple_nf4.py`)**:
+5. **10.73 GiB NF4-g32 Shared-`mmap` RAM-Resident PLE (`tools/qwen4-sm75/quantize_ple_nf4.py`)**:
    - Shrinks 20 GiB FP8 PLE to `10.73 GiB` zero-copy across TP0/TP1 (`avg_cos=0.9962`, `0.033 ms` Triton GPU decode)
-5. **Offline FP8 W8A16 Marlin Dense + `lm_head` + HyperConnection-Up Slimming (`tools/qwen4-sm75/quantize_dense_w8a16.py`)**:
+6. **Offline FP8 W8A16 Marlin Dense + `lm_head` + HyperConnection-Up Slimming (`tools/qwen4-sm75/quantize_dense_w8a16.py`)**:
    - 342 dense BF16 tensors (`3.91 → 1.96 GiB`, `min_cos=0.9996`, converts in ~47s on CPU, zero calibration GPU needed)
-6. **Guide**: See **[Qwen4 SM75 Optimization & SSD KV Guide](docs/QWEN4_SM75_OPTIMIZATION.md)** ([简体中文](docs/QWEN4_SM75_OPTIMIZATION.zh-CN.md)).
+7. **Guide**: See **[Qwen4 SM75 Optimization & SSD KV Guide](docs/QWEN4_SM75_OPTIMIZATION.md)** ([简体中文](docs/QWEN4_SM75_OPTIMIZATION.zh-CN.md)).
 
 </details>
 

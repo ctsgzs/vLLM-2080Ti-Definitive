@@ -5,36 +5,41 @@
 
 ## 🏆 双 RTX 2080 Ti（2018 图灵 SM75）× Qwen4-35B-A3B 实测成绩单（`ctsgzs` Fork）
 
-> **113K 冷预填 `6,109 tok/s` · 单步解码 `14.1 ms`（113K 峰值 `467 tok/s`，跨越 113K 仅增 `1.2 ms`！）· 最高 `104 万` 纯 GPU KV Cache · `10.73 GiB` 常驻内存 NF4 PLE · 跨重启 NVMe 硬盘 KV 持久化**
+> **Wave 4 原生百万上下文（`util=0.92` 纯 GPU KV 池 `1,965,211 tok`，`1.87× 1M`，支持 `4×256K` / `2×512K` 并发）· `113K` 解码 `216.1 tok/s`（反快 FP8 `+9.4%`）· `113K` 冷预填 `5,934 tok/s` · 跨重启 NVMe 硬盘 KV 首字 `0.532s`（`99.23%` 命中）· PR #1 17 项长文规则 `100%` 逐字节一致**
 
-*实测环境：2× RTX 2080 Ti 22GB（SM75，NVLink NV2，250W）· 模型：`Qwen4-35B-A3B-W4A16` + `W8Dense-FP8-Full` + `10.73 GiB NF4-g32` 共享 `mmap` 常驻内存 PLE + DFlash2（`k=7`）· 基于 [`weicj/vLLM-2080Ti-Definitive`](https://github.com/weicj/vLLM-2080Ti-Definitive)（`v0.3.4` / vLLM `v0.34.0`）*
+*实测环境：2× RTX 2080 Ti 22GB（SM75，NVLink NV2，250W）· 模型：`Qwen4-35B-A3B-W4A16` + `W8Dense-FP8-Full` + `10.73 GiB NF4-g32` 共享 `mmap` 常驻内存 PLE + DFlash2（`k=7`）· Wave 4 图灵洁净室 `Q4-BMS` KV（`288 B/tok`）+ `FP8 E4M3` QSA 索引器（`32 B/tok`）· 基于 [`weicj/vLLM-2080Ti-Definitive`](https://github.com/weicj/vLLM-2080Ti-Definitive)（`v0.3.4` / vLLM `v0.34.0`）*
 
-| 测试项 | 本 Fork 优化后（Wave 3 `v0.3.4-qwen4-wave3`） | 优化前基线 | 提升幅度 |
+| 测试项 | **Wave 4（`Q4-BMS` + `FP8 索引器`，`util=0.92`）** | Wave 3 基线（`FP8 KV`，`util=0.92`） | 提升幅度 |
 | :--- | :--- | :--- | :--- |
-| **高熵冷预填（0% 缓存，4K → 56K → 113K）** | **`6,049` / `6,265` / `6,109 tok/s`**（113K 首字仅 **`18.51s`**） | `1,795`（16K）/ `3,580 tok/s`（111K FP8 读盘） | **+71% – 3.4×** |
-| **短上下文解码（`41–49 tok`）** | **`14.1–14.4 ms/步`** · 写 Python 代码 **`252.2 tok/s`** · 峰值 **`427.3 tok/s`** | `18.5 ms/步`（`~169 tok/s`） | **单步延迟 -23.8%** |
-| **113K 超长上下文解码（`113,101 tok`）** | **`15.3–15.6 ms/步`** · 峰值 **`467.3 tok/s`**（较 41 tok 仅 **`+1.2 ms`**！） | `~30+ ms/步`（`~110 tok/s`） | **提速 ~2.0×** |
-| **248K 极限长文解码（`247,652 tok`）** | 写 Python LRU Cache **`175.2 tok/s`** | — | 贴近 262K 依旧丝滑 |
-| **纯 GPU FP8 KV Cache 容量** | 稳定档 **`925,017 tok`**（`3.53× 262K` @ `util=0.92`，**每卡预留 `1.7 GiB` 安全显存**；极限档 @ `0.96` 达 **`1,040,227 tok`** / `3.97× 262K`） | `888K tok`（`3.39× 262K` @ `0.96`） | **显存多抠 1.1 GiB/卡** |
-| **10 题综合质检与工具调用** | **10/10 全过**（多步算术、应用题、中文逻辑、严格 JSON、可执行 Python、二分查错、16K 大海捞针、天气工具调用） | 6/6 网安工具调用全过 | **精度零跌落** |
-| **32K 跨容器重启 NVMe 硬盘 KV 缓存** | **首字延迟 TTFT `0.977s`**（`docker restart` 后 SSD 命中 **93%**，精确召回） | 冷启动 TTFT `7.285s` | **首字提速 7.5×** |
+| **纯 GPU KV Cache 容量（`DFlash2 k=7`）** | **`1,965,211 tok`**（**`1.87× 1M`**、`3.28× 512K`、`5.23× 256K`；跑完 1M 后每卡仍剩 `>1.0 GiB` 安全显存！） | `925,017 tok`（`3.53× 262K`；`0.88× 1M` 装不下） | **容量暴涨 `2.12×`** |
+| **原生 1M 单请求实测（`999,897 tok`，`0%` 命中）** | **冷启动首字 `293.54s`（`3,406 tok/s`）** · 解码 `135.9 tok/s` · **3/3 精准召回** | `util=0.92` 下无法容纳 1M | **双 2080 Ti 解锁原生 1M** |
+| **真实满载并发（`4×256K` 与 `2×512K`）** | **`4×256K`（`980K`）**：`198.1s`，`4,946 tok/s`，**12/12 召回** · **`2×512K`（`980K`）**：`224.2s`，`4,370 tok/s`，**6/6 召回** | 最多 `3×262K` | **零 OOM 稳跑 `4×256K` / `2×512K`** |
+| **高熵冷预填（`0%` 缓存，`56K` → `113K`）** | **`6,204` / `5,934 tok/s`**（113K 首字 **`18.97s`**，仅 `-3.08%`） | `6,265` / `6,123 tok/s`（113K 首字 `18.38s`） | 控制在 `<5%` 预算内 |
+| **同机同题解码对照（`DFlash2 k=7` 开启）** | **Python LRU `227.3 tok/s`** · **合成计数 `381.0 tok/s`** · **`113K` 代码 `216.1 tok/s`** | Python `224.7` · 合成 `356.6` · `113K` `197.5 tok/s` | **`+1.1%` / `+6.8%` / `+9.4%`** |
+| **纯主模型步长对照（`DFlash2` 关闭）** | **Python `92.85 tok/s`（`10.77 ms`）** · **`113K` `87.25 tok/s`（`11.46 ms`）** | Python `92.20`（`10.85 ms`）· `113K` `86.47`（`11.57 ms`） | **全线反快 `+0.7% ~ +0.9%`** |
+| **严格单变量质量 A/B（`DFlash2` 关闭）** | **PR #1 17 项长文规则（`2K/50K/174K`）：`17/17 × 3`（100% 逐字节完全一致！）** · 工具调用 `3/3`（`173K`）· 6 跳推理 `3/3`（`256K`）· 代码修复 `2/2`（`128K`）· **TF `173K`：PPL `4.39`（`-0.038`），Top-1 `96.65%`，KL `0.0305`** | FP8 基线（`17/17 × 3`、工具 `3/3`、6 跳 `3/3`、PPL `4.43`） | **与 FP8 精度持平** |
+| **32K 跨容器重启 NVMe 硬盘 KV 缓存** | **热首字 TTFT `0.532s`**（`docker restart` 后 SSD 命中 **`99.23%`**，精确召回，格式隔离目录 `tier0-q4bms-v1-idx8`） | `0.977s`（`93%` 命中；冷启动 `5.91s`） | **比冷启动快 `11.1×` / 比 W3 快 `1.84×`** |
 
 <details>
-<summary><strong>🔧 本 Fork 核心 SM75 算子与系统级优化清单</strong></summary>
+<summary><strong>🔧 本 Fork 核心 SM75 算子与系统级优化清单（Wave 1–4）</strong></summary>
 
-1. **图灵原生 PTX `m16n8k8` QSA 三件套（`docker/sm75/qwen4/qsa_sm75_sparse.cu`，全 0 溢出）**：
+1. **Wave 4 洁净室 SM75 原生 PTX `Q4-BMS` KV 缓存 + `FP8 E4M3` QSA 索引器（`qsa_sm75_sparse.cu`、`wave4-q4bms-kv.patch`，全 0 溢出）**：
+   - 主 QSA K/V（`288 B/tok`，16B 对齐 `BLNHC`）：`RHT128 + 16-tok INT4 块均值消除（BMS）+ NF4-g128`（真实 Qwen4 张量 `OutCos=0.99924`）；Prefill 编码仅 `26.5 µs/层`（`0` Bank Conflict），Decode Split-K `55.7 µs`（`ncu` 实测 DRAM 吞吐直降 `-40%`），逆向 RHT128 融合进 Merge 仅 `6.3 µs`（`0` Bank Conflict）。
+   - 无缩放 `FP8 E4M3` QSA 索引器（`32 B/tok`，与 `torch.float8_e4m3fn` 比特级一致，Top-2048 权重差 `<0.012%`）：`111K` 解码 `24.2 → 15.7 µs`（`1.53×`），`1M` `186.0 → 142.7 µs`（`1.30×`），使端到端解码反超 FP8！
+   - 默认关闭（`Q4BMS_KV=0` 零破坏兼容 Wave 3），通过 `Q4BMS_KV=1 INDEXER_FP8=1` 一键启用，并自动按格式隔离 NVMe SSD 目录（`tier0-q4bms-v1-idx8` vs `tier0`）。
+2. **图灵原生 PTX `m16n8k8` QSA 三件套（`docker/sm75/qwen4/qsa_sm75_sparse.cu`，全 0 溢出）**：
    - QSA 稀疏 Prefill：`5.105 → 2.444 ms`（**`2.09×`**，共享内存 `30.3 → 11.1 KiB`，`cos=1.0000000`）
    - QSA 稀疏 Decode Split-K（`NUM_SPLITS=8`，原生支持 CUDA Graph）：`177.2 → 50.0 µs`（**`3.54×`**，`cos=0.9999999`）
    - 常驻网格 QSA Indexer Decode（42 寄存器 + 合并行写回）：111K 耗时 `194.5 → 29.9 µs`（**`6.51×`**，`max_err=1e-6`）
-2. **修复 vLLM 上游 Triton 3D 滑动窗口 Split-K 饥饿 Bug（`sm75-qsa-ple-opt.patch`）**：
+3. **修复 vLLM 上游 Triton 3D 滑动窗口 Split-K 饥饿 Bug（`sm75-qsa-ple-opt.patch`）**：
    - 修复 DFlash2 在长上下文按全文而非 `sliding_window=2048` 切分导致的单块串行卡死 + SM75 2-warp 调优：32K+ 单层 `643.5 → 70.7 µs`（**`9.1×`**，单步直省 `2.87 ms`）
-3. **256-CTA `LDG.128` 向量化 FlashQLA GDN 预填内核（`tools/flashqla_sm75_patches/gdn_forward.cu`）**：
+4. **256-CTA `LDG.128` 向量化 FlashQLA GDN 预填内核（`tools/flashqla_sm75_patches/gdn_forward.cu`）**：
    - `3.619 → 1.114 ms`（**`3.25×`**，0 溢出，54 寄存器，`max_diff=2e-6`）
-4. **`10.73 GiB NF4-g32` 共享 `mmap` 常驻内存 PLE（`tools/qwen4-sm75/quantize_ple_nf4.py`）**：
+5. **`10.73 GiB NF4-g32` 共享 `mmap` 常驻内存 PLE（`tools/qwen4-sm75/quantize_ple_nf4.py`）**：
    - 20 GiB FP8 PLE 压缩至 `10.73 GiB` 双卡零拷贝共享内存（`avg_cos=0.9962`，Triton GPU 解码仅 `0.033 ms`）
-5. **离线 CPU FP8 W8A16 Marlin 稠密层 + `lm_head` + HyperConnection-Up 瘦身（`tools/qwen4-sm75/quantize_dense_w8a16.py`）**：
+6. **离线 CPU FP8 W8A16 Marlin 稠密层 + `lm_head` + HyperConnection-Up 瘦身（`tools/qwen4-sm75/quantize_dense_w8a16.py`）**：
    - 342 个稠密张量 `3.91 → 1.96 GiB`（`min_cos=0.9996`，本机 CPU 47 秒直出，无需校准卡）
-6. **完整复现文档**：详见 **[双 2080 Ti Qwen4 优化与硬盘 KV 缓存复现指南](docs/QWEN4_SM75_OPTIMIZATION.zh-CN.md)**（[English](docs/QWEN4_SM75_OPTIMIZATION.md)）。
+7. **完整复现文档**：详见 **[双 2080 Ti Qwen4 优化与硬盘 KV 缓存复现指南](docs/QWEN4_SM75_OPTIMIZATION.zh-CN.md)**（[English](docs/QWEN4_SM75_OPTIMIZATION.md)）。
 
 </details>
 
