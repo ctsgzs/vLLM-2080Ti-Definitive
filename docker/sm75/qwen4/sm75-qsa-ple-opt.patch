@@ -118,7 +118,7 @@ Binary files base_v034/vllm/model_executor/warmup/__pycache__/qwen4_exp_qsa_warm
  class Qwen4ExpPLEDiskOffloadEmbedding(Qwen4ExpPLEEmbedding):
      """PLE rows read on the host from the checkpoint shard files.
  
-@@ -125,6 +176,119 @@
+@@ -125,6 +176,120 @@
          self._bound = False
          self._fds: dict[str, int] = {}
          self._sources: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
@@ -203,6 +203,7 @@ Binary files base_v034/vllm/model_executor/warmup/__pycache__/qwen4_exp_qsa_warm
 +        self._nf4_codebook = torch.tensor(
 +            _PLE_NF4_LEVELS, dtype=torch.float32, device=device
 +        )
++        self._nf4_readahead = os.getenv("SM75_PLE_READAHEAD") == "1"
 +        self._nf4_mmap_enabled = True
 +        logger.info(
 +            "Enabled shared NF4-g32 mmap PLE table: %s (rows=%d, %.2f GiB)",
@@ -238,7 +239,7 @@ Binary files base_v034/vllm/model_executor/warmup/__pycache__/qwen4_exp_qsa_warm
  
      def allocate_embedding_weight(
          self,
-@@ -143,6 +307,9 @@
+@@ -143,6 +308,9 @@
          name: str,
      ) -> None:
          """Keep a checkpoint shard as a zero-copy byte view of its storage."""
@@ -248,7 +249,7 @@ Binary files base_v034/vllm/model_executor/warmup/__pycache__/qwen4_exp_qsa_warm
          if self._bound:
              raise RuntimeError("PLE disk offload does not support weight reload")
          dtype = getattr(self, name).dtype
-@@ -158,6 +325,10 @@
+@@ -158,6 +326,10 @@
  
      def bind_file_shards(self) -> None:
          """Record each shard's file and offset and release the loader's views."""
@@ -259,7 +260,7 @@ Binary files base_v034/vllm/model_executor/warmup/__pycache__/qwen4_exp_qsa_warm
          if self._bound or self._dummy:
              self._bound = True
              return
-@@ -184,11 +355,36 @@
+@@ -184,11 +356,56 @@
          self._bound = True
  
      def copy_ids_to_host(self, ids: torch.Tensor) -> None:
@@ -278,6 +279,26 @@ Binary files base_v034/vllm/model_executor/warmup/__pycache__/qwen4_exp_qsa_warm
 +            out = self._nf4_host[:num_tokens].flatten(0, 1)
 +            n = ids.numel()
 +            if n <= 512:
++                if self._nf4_readahead:
++                    # IDs are on the host now. Queue sparse reads before the
++                    # synchronous gather waits for each nonresident NF4 page.
++                    mapping = self._nf4_mmap._mmap
++                    rows = self._nf4_table.shape[0]
++                    try:
++                        for row in ids.tolist():
++                            if not 0 <= row < rows:
++                                continue  # Leave index errors to index_select.
++                            # The sub-page header maps from file offset zero.
++                            offset = _PLE_NF4G32_HEADER_SIZE + row * _PLE_NF4G32_ROW_BYTES
++                            start = offset - offset % mmap.PAGESIZE
++                            # Include both pages if the row straddles a boundary.
++                            mapping.madvise(
++                                mmap.MADV_WILLNEED,
++                                start,
++                                offset - start + _PLE_NF4G32_ROW_BYTES,
++                            )
++                    except OSError:
++                        pass  # Hints are optional. Always run the original gather.
 +                torch.index_select(self._nf4_table, 0, ids, out=out)
 +            else:
 +                workers = min(4, (n + 511) // 512)
@@ -298,7 +319,7 @@ Binary files base_v034/vllm/model_executor/warmup/__pycache__/qwen4_exp_qsa_warm
          if not self._fds:
              for _, host, _ in self._planes.values():
                  host[:num_tokens].view(torch.uint8).zero_()
-@@ -202,6 +398,25 @@
+@@ -202,6 +419,25 @@
                  out = host[:num_tokens].flatten(0, 1).view(torch.uint8)
                  self._read_rows(name, shard, local, rows[: ids.numel()])
                  torch.index_select(rows[: ids.numel()], 0, inverse, out=out)
@@ -324,7 +345,7 @@ Binary files base_v034/vllm/model_executor/warmup/__pycache__/qwen4_exp_qsa_warm
          for staging, host, _ in self._planes.values():
              staging[:num_tokens].copy_(host[:num_tokens], non_blocking=True)
  
-@@ -219,7 +434,7 @@
+@@ -219,7 +455,7 @@
          first, last = start // page, (start + row_bytes - 1) // page
          run = torch.ones_like(first, dtype=torch.bool)
          run[1:] = (first[1:] > last[:-1] + 1) | (shard[1:] != shard[:-1])
@@ -333,7 +354,7 @@ Binary files base_v034/vllm/model_executor/warmup/__pycache__/qwen4_exp_qsa_warm
          for fd, lo, hi in zip(
              fds[shard[run]].tolist(),
              first[run].tolist(),
-@@ -228,15 +443,72 @@
+@@ -228,15 +464,72 @@
              os.posix_fadvise(
                  fd, lo * page, (hi - lo + 1) * page, os.POSIX_FADV_WILLNEED
              )
