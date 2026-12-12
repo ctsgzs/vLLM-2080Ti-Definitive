@@ -121,3 +121,70 @@ sudo CACHE_DIR=/mnt/docker/qwen4-kv-cache bash tools/qwen4-sm75/prune_kv_cache.s
 echo "0 * * * * root CACHE_DIR=/mnt/docker/qwen4-kv-cache /path/to/vLLM-2080Ti-Definitive/tools/qwen4-sm75/prune_kv_cache.sh >> /var/log/qwen4-kv-cache-prune.log 2>&1" \
   | sudo tee /etc/cron.d/qwen4-kv-cache-prune
 ```
+
+## 4. Experimental NF4 page read-ahead
+
+### Small CPU gathers in the SM75 image
+
+Rebuild the image from this branch. Set `PLE_NF4_PATH` to the **container path**
+of the [NF4-g32 table](../tools/qwen4-sm75/quantize_ple_nf4.py) and add
+`SM75_PLE_READAHEAD=1` to the Step 3 environment. Omit the flag to disable it
+(default). The launch helper forwards it only when an NF4 path is set.
+This is independent of the whole-table warmup at startup.
+
+For the existing small branch (up to 512 rows, 32 positions at 16 heads),
+the worker issues `MADV_WILLNEED` after IDs arrive on the host, covering
+both pages of a split row. The same `torch.index_select` runs even if the
+kernel declines the hints. Larger batches still use the original thread pool.
+
+Use a read-only **host path** for these tests. Change the seed between runs
+to reduce reuse of previously touched pages.
+
+```bash
+IMAGE=${VLLM_DOCKER_IMAGE:-vllm-2080ti:0.3.4-vllm0.34.0}
+TABLE=/path/to/ple_nf4_g32.bin
+docker run --rm --network none --entrypoint python3 -e OMP_NUM_THREADS=1 \
+  -v "$TABLE:/table:ro" \
+  -v "$PWD/tests/standalone_tests/test_ple_readahead.py:/test.py:ro" \
+  "$IMAGE" /test.py --table /table --seed 75071313
+```
+
+On the Wave 4 image with this patched module, 8-position CPU gathers on
+the 10.73 GiB table took **11.610 → 1.214 ms** on first access and
+**0.040 → 0.189 ms** on immediate replay (24 batches per arm, median).
+The test compares bytes against direct indexing and checks split rows,
+the last row, hint failure and the 32/33-position boundary.
+
+### Separate 16K prefill experiment
+
+Run the [benchmark](../tools/qwen4-sm75/bench_ple_readahead.py) on the same
+Linux host as an idle Qwen4-35B-A3B service, using the **same file** as
+the workers. Leave the small-gather switch off. Enable prompt token details.
+The benchmark uses the 16-head NF4-g32 mapping for this checkpoint.
+
+```bash
+python3 tools/qwen4-sm75/bench_ple_readahead.py --table "$TABLE" \
+  --base-url http://127.0.0.1:8000 --model qwen4-35b --seed 400
+```
+
+The client compares ordinary requests with an extra tokenization and
+asynchronous page hints overlapped with generation. It measures through
+the first nonempty streamed content, including the extra tokenization.
+Eight different synthetic logs use balanced first visits (A B B A B A A B).
+Each is then replayed once per arm. Every measured request uses a fresh
+cache salt and must report zero cached tokens. Linux page cache is retained.
+
+| Local Wave 5 service, 16,384 input tokens | Direct | Client hints |
+|---|---:|---:|
+| First visit, median TTFT (4 per arm) | 3.768 s | 2.737 s |
+| Input tokens / median TTFT | 4,348 tok/s | 5,986 tok/s |
+| Replay, median TTFT (8 per arm) | 2.692 s | 2.711 s |
+
+These are the original client experiment's results on a local derivative
+with dual 22 GiB RTX 2080 Ti (280 W each), NVLink TP2, Potatoko Qwen4 Omni v31 35B-A3B
+(W4A16 experts, W8A16 FP8 dense), NF4-g32 PLE, Q4-BMS KV, FP8 index and
+DFlash2-Agent k=7. The prefill chunk limit was 4,096 and the context
+limit was 1,048,576. The benchmark sends greedy requests with thinking
+disabled and an 8-token output budget. The table measures client-visible
+prefill. The image switch alone does not prefetch full prompts.
+Concurrent and 1M gains from client hints remain unmeasured.

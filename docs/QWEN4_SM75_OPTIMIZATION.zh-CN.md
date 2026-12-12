@@ -117,3 +117,43 @@ sudo CACHE_DIR=/mnt/docker/qwen4-kv-cache bash tools/qwen4-sm75/prune_kv_cache.s
 echo "0 * * * * root CACHE_DIR=/mnt/docker/qwen4-kv-cache /你的仓库路径/tools/qwen4-sm75/prune_kv_cache.sh >> /var/log/qwen4-kv-cache-prune.log 2>&1" \
   | sudo tee /etc/cron.d/qwen4-kv-cache-prune
 ```
+
+## 4. NF4 按页预读实验
+
+### SM75 镜像的小批量 CPU 取行
+
+用本分支重新构建镜像。第 3 步设置 `PLE_NF4_PATH` 指向[生成的 NF4-g32 表](../tools/qwen4-sm75/quantize_ple_nf4.py)在**容器内的路径**，同时设置 `SM75_PLE_READAHEAD=1`。省略开关即关闭，这是默认行为。启动脚本仅在配置 NF4 路径后转发开关。它和启动时的全表预热相互独立。
+
+现有小批量分支最多处理 512 行，16 个头对应 32 个位置。行号传回主机后，工作进程通过 `MADV_WILLNEED` 提示系统提前读取所需页，跨页行覆盖两页。即使系统拒绝提示，仍执行原有的 `torch.index_select`。大批量继续使用原线程池。
+
+以下测试使用**宿主机路径**并只读映射权重表。复测时更换种子可减少重复访问已读页。
+
+```bash
+IMAGE=${VLLM_DOCKER_IMAGE:-vllm-2080ti:0.3.4-vllm0.34.0}
+TABLE=/path/to/ple_nf4_g32.bin
+docker run --rm --network none --entrypoint python3 -e OMP_NUM_THREADS=1 \
+  -v "$TABLE:/table:ro" \
+  -v "$PWD/tests/standalone_tests/test_ple_readahead.py:/test.py:ro" \
+  "$IMAGE" /test.py --table /table --seed 75071313
+```
+
+在 Wave 4 镜像中加载此次补丁生成的模块，实测 10.73 GiB 权重表。8 个位置的 CPU 取行首次耗时 **11.610 → 1.214 ms**，立即重读耗时 **0.040 → 0.189 ms**，每侧 24 批取中位数。测试逐字节对照直接索引结果，覆盖跨页、末行、预读提示失败和 32/33 个位置的分支边界。
+
+### 单独验证 16K 预填
+
+在空闲的 Qwen4-35B-A3B 服务所在的 Linux 宿主机上运行[对照脚本](../tools/qwen4-sm75/bench_ple_readahead.py)。使用与工作进程**同一份文件**，关闭小批量预读开关，启用提示词用量明细。脚本使用该模型的 16 头 NF4-g32 行映射。
+
+```bash
+python3 tools/qwen4-sm75/bench_ple_readahead.py --table "$TABLE" \
+  --base-url http://127.0.0.1:8000 --model qwen4-35b --seed 400
+```
+
+客户端比较直接请求与额外分词后异步预读两种方式，预读和推理重叠。首字时间从请求开始计到首个非空流式内容，包含额外分词。8 份不同的合成日志首次按 A B B A B A A B 分组，随后每份在两种模式各重放一次。每条计分请求使用独立的缓存标识，要求服务端报告前缀命中为零。保留 Linux 页缓存。
+
+| 本地 Wave 5 服务，输入 16,384 token | 直接请求 | 客户端预读 |
+|---|---:|---:|
+| 首次首字中位数，每侧 4 条 | 3.768 s | 2.737 s |
+| 输入量 ÷ 首字中位数 | 4,348 tok/s | 5,986 tok/s |
+| 重放首字中位数，每侧 8 条 | 2.692 s | 2.711 s |
+
+表中是原始客户端实验在本地衍生版本上的成绩。双 RTX 2080 Ti 22 GiB（每卡 280 W），NVLink TP2，Potatoko Qwen4 Omni v31 35B-A3B（W4A16 专家、W8A16 FP8 稠密层），NF4-g32 PLE、Q4-BMS KV、FP8 索引、DFlash2-Agent k=7，预填块上限 4,096，上下文上限 1,048,576。贪心采样，关闭思考，输出预算 8 token。此处统计客户端可见的预填速度。仅开启镜像内的小批量开关不会预读整段提示。客户端预读对并发和 1M 的效果尚未测量。

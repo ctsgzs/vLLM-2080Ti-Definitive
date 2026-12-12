@@ -70,6 +70,9 @@ if [[ -n "$PLE_NF4_PATH" ]]; then
     -e "VLLM_QWEN4_PLE_NF4_PATH=${PLE_NF4_PATH}"
     -e "VLLM_QWEN4_PLE_NF4_WARMUP=${PLE_NF4_WARMUP}"
   )
+  if [[ "${SM75_PLE_READAHEAD:-}" == "1" ]]; then
+    EXTRA_DOCKER_ARGS+=(-e SM75_PLE_READAHEAD=1)
+  fi
 fi
 
 if [[ "$ENABLE_DISK_KV_CACHE" == "1" ]]; then
