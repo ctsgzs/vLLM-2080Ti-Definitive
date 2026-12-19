@@ -159,7 +159,7 @@ diff --git a/vllm/models/qwen4_exp/nvidia/ops/qsa_indexer.py b/vllm/models/qwen4
 diff --git a/vllm/models/qwen4_exp/nvidia/ops/qsa.py b/vllm/models/qwen4_exp/nvidia/ops/qsa.py
 --- a/vllm/models/qwen4_exp/nvidia/ops/qsa.py	2026-12-07 04:42:43.045082038 +0000
 +++ b/vllm/models/qwen4_exp/nvidia/ops/qsa.py	2026-12-07 04:52:19.789465631 +0000
-@@ -803,6 +803,200 @@
+@@ -803,6 +803,215 @@
          tl.store(p_base + safe_tok, prob, mask=valid)
  
  
@@ -204,6 +204,13 @@ diff --git a/vllm/models/qwen4_exp/nvidia/ops/qsa.py b/vllm/models/qwen4_exp/nvi
 +        out,
 +        float(attn_scale),
 +    )
++
++
++@lru_cache(maxsize=1)
++def _q4bms_prefill_stage_tokens() -> int:
++    import os
++
++    return int(os.environ.get("VLLM_QWEN4_Q4BMS_PREFILL_STAGE_TOKENS", "0"))
 +
 +
 +def qsa_sparse_paged_attention_prefill_q4bms_sm75(
@@ -282,7 +289,7 @@ diff --git a/vllm/models/qwen4_exp/nvidia/ops/qsa.py b/vllm/models/qwen4_exp/nvi
 +            continue
 +
 +        if req_seq_len > 4096:
-+            _qsa_sm75_sparse.qsa_sparse_paged_attention_q4bms_sm75(
++            args = (
 +                q[r0:r1],
 +                kv_cache,
 +                logical_indices[r0:r1],
@@ -292,6 +299,14 @@ diff --git a/vllm/models/qwen4_exp/nvidia/ops/qsa.py b/vllm/models/qwen4_exp/nvi
 +                out[r0:r1],
 +                float(attn_scale),
 +            )
++            # Only stage the measured full SM75 chunk. Keep smaller spans
++            # and longer prefixes on the constant-scratch paged kernel.
++            if c == 4032 and req_seq_len <= _q4bms_prefill_stage_tokens():
++                _qsa_sm75_sparse.qsa_sparse_paged_attention_q4bms_staged_sm75(
++                    *args, req_id, req_seq_len
++                )
++            else:
++                _qsa_sm75_sparse.qsa_sparse_paged_attention_q4bms_sm75(*args)
 +            continue
 +
 +        k_fp16 = torch.empty((req_seq_len, head_dim), dtype=torch.float16, device=device)
