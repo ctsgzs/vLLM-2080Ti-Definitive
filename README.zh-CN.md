@@ -5,6 +5,31 @@
 
 ## 🏆 双 RTX 2080 Ti（2018 图灵 SM75）× Qwen4-35B-A3B 实测成绩单（`ctsgzs` Fork）
 
+### Wave 8 + QSA 预填优化 · 每卡 250 W
+
+**34K 冷预填 7,228 tok/s，113K 冷预填 6,678 tok/s。** 在 113K 日志中找出三个标签，再生成 Python 提取函数和单测，流式解码中位数为 **260.1 tok/s**。这项解码成绩仅代表该代码任务。
+
+| 输入 token | 冷请求数 | 预填（tok/s） | 首段正文等待 | 取回结果 |
+| ---: | ---: | ---: | ---: | :--- |
+| 34,078–34,148 | 8 | **7,228** | 4.72 秒 | 8 次均取回全部 3 个标签 |
+| 113,216–113,501 | 8 | **6,678** | 16.96 秒 | 8 次均取回全部 3 个标签 |
+| 999,897 | 1 | **3,982** | 251.10 秒 | 3 个值均正确，回复带 Markdown 围栏，裸 JSON 校验失败 |
+
+双 RTX 2080 Ti 22 GiB，NVLink TP2，vLLM 0.34.0。小土豆子 v33 DPO 使用 W4A16 专家、W8A16 稠密层、驻留内存的 NF4-g32 PLE、Q4-BMS KV、FP8 索引和 DFlash2-Agent（7 个草稿 token，关闭 MTP）。上下文上限为 1,048,576。
+
+<details>
+<summary>测试方法、280 W 对照与复现设置</summary>
+
+- 单请求串行，温度为 0，关闭思考。34K 和 113K 各用 4 份合成日志，每份跑两次，表中取中位数。近百万输入使用另一份归档文本，只跑一次。每次使用独立的 `cache_salt`，缓存命中均为 0。
+- 预填速度按输入 token 数除以客户端收到首段非空正文前的用时计算，包含分词与调度。解码速度按输出 token 数减 1 后除以首末正文片段的时间差计算。113K 任务输出 247–482 token，标签核对不覆盖生成代码的正确性。
+- 历史每卡 280 W、风扇目标 100% 时，34K 和 113K 同题各测 4 次，预填中位数分别为 7,555 和 6,981 tok/s。本次分别低 4.33% 和 4.34%。历史测试在进程内切换 QSA，本次直接加载组合镜像并按温度调速，功耗和散热条件也有变化。
+- 温度稳定后的复测和近百万输入测试中，两卡峰值分别为 63°C 和 70°C。约每秒采样一次，驱动均未报告热降频。
+- 实测组合为 [Wave 8](https://github.com/ctsgzs/vLLM-2080Ti-Definitive/pull/6) 加 [QSA 优化](https://github.com/ctsgzs/vLLM-2080Ti-Definitive/pull/5)。从合并后的源码复现时，按[双卡构建指南](docs/QWEN4_SM75_OPTIMIZATION.zh-CN.md)依次重建 Wave 4、7、8，确保底层镜像包含新版 QSA。保留 Wave 7 的六个开关，使用 Wave 8 镜像并设置 `SM75_HC_SP=1 Q4BMS_KV=1 INDEXER_FP8=1 Q4BMS_PREFILL_STAGE_TOKENS=28224`。
+
+</details>
+
+### Wave 4 与 Wave 3 历史对照
+
 > **Wave 4 原生百万上下文（`util=0.92` 纯 GPU KV 池 `1,965,211 tok`，`1.87× 1M`，支持 `4×256K` / `2×512K` 并发）· `113K` 解码 `216.1 tok/s`（反快 FP8 `+9.4%`）· `113K` 冷预填 `5,934 tok/s` · 跨重启 NVMe 硬盘 KV 首字 `0.532s`（`99.23%` 命中）· PR #1 17 项长文规则 `100%` 逐字节一致**
 
 *实测环境：2× RTX 2080 Ti 22GB（SM75，NVLink NV2，250W）· 模型：`Qwen4-35B-A3B-W4A16` + `W8Dense-FP8-Full` + `10.73 GiB NF4-g32` 共享 `mmap` 常驻内存 PLE + DFlash2（`k=7`）· Wave 4 图灵洁净室 `Q4-BMS` KV（`288 B/tok`）+ `FP8 E4M3` QSA 索引器（`32 B/tok`）· 基于 [`weicj/vLLM-2080Ti-Definitive`](https://github.com/weicj/vLLM-2080Ti-Definitive)（`v0.3.4` / vLLM `v0.34.0`）*

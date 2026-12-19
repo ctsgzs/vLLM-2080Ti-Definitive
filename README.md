@@ -5,6 +5,31 @@ Language: English | [简体中文](README.zh-CN.md)
 
 ## 🏆 Dual RTX 2080 Ti (2018 Turing SM75) × Qwen4-35B-A3B Headline Results (`ctsgzs` Fork)
 
+### Wave 8 with QSA prefill optimization · 250 W per GPU
+
+**Cold prefill reached 7,228 tok/s at 34K and 6,678 tok/s at 113K.** On the 113K task, the model retrieved three tags from a log and wrote a Python extractor and a unit test. Median streaming decode was **260.1 tok/s** for this coding task.
+
+| Input tokens | Cold requests | Prefill (tok/s) | Time to first text | Retrieval |
+| ---: | ---: | ---: | ---: | :--- |
+| 34,078–34,148 | 8 | **7,228** | 4.72 s | All 3 tags on every request |
+| 113,216–113,501 | 8 | **6,678** | 16.96 s | All 3 tags on every request |
+| 999,897 | 1 | **3,982** | 251.10 s | All 3 values correct. Markdown fences caused raw JSON parsing to fail. |
+
+Two 22 GiB RTX 2080 Ti cards ran vLLM 0.34.0 with TP2 over NVLink. The Potatoko v33 DPO checkpoint used W4A16 experts, W8A16 dense layers, a RAM-resident NF4-g32 PLE table, Q4-BMS KV, an FP8 indexer and DFlash2-Agent (7 draft tokens, MTP off). The context limit was 1,048,576 tokens.
+
+<details>
+<summary>Method, 280 W comparison and reproduction settings</summary>
+
+- Requests ran one at a time at temperature 0 with thinking disabled. The 34K and 113K rows report medians over four synthetic logs per length, each run twice. The near-million-token row is a single run on a separate archive prompt. Each request used a fresh `cache_salt` and recorded zero cache hits.
+- Prefill divides input tokens by client time to the first nonempty text chunk, including tokenization and scheduling. Streaming decode divides output tokens minus one by elapsed time between the first and last text chunks. The 113K task produced 247–482 output tokens. The tag checks did not assess the generated code.
+- At 280 W per GPU with a 100% fan target, four runs per length on the same prompts gave median prefill of 7,555 and 6,981 tok/s. The 250 W measurements were 4.33% and 4.34% lower. The earlier benchmark switched QSA implementations in process. This run loaded the combined image directly and used a temperature-based fan curve, so cooling and runtime setup also differed.
+- In both the thermally stable repeat and the near-million-token run, the GPUs peaked at 63°C and 70°C respectively. The driver reported no thermal throttling in samples taken about once a second.
+- The benchmark combined [Wave 8](https://github.com/ctsgzs/vLLM-2080Ti-Definitive/pull/6) with the [QSA optimization](https://github.com/ctsgzs/vLLM-2080Ti-Definitive/pull/5). To reproduce from the merged source, follow the [dual-GPU build guide](docs/QWEN4_SM75_OPTIMIZATION.md) and rebuild Waves 4, 7 and 8 in order so the base image includes the new QSA extension. Keep the six Wave 7 switches, select the Wave 8 image and set `SM75_HC_SP=1 Q4BMS_KV=1 INDEXER_FP8=1 Q4BMS_PREFILL_STAGE_TOKENS=28224`.
+
+</details>
+
+### Historical comparison of Wave 4 and Wave 3
+
 > **Wave 4 Native 1M Context (`1,965,211` GPU KV @ `util=0.92`, `1.87× 1M`, `4×256K` / `2×512K` Concurrent) · `113K` Decode `216.1 tok/s` (`+9.4%` vs FP8) · `5,934 tok/s` Cold Prefill at `113K` · `0.532s` Cross-Restart NVMe SSD TTFT (`99.23%` Hit) · `17/17 × 3` Byte-Identical Long-Context Rules**
 
 *Hardware: 2× RTX 2080 Ti 22GB (SM75, NVLink NV2, 250W) · Model: `Qwen4-35B-A3B-W4A16` + `W8Dense-FP8-Full` + `NF4-g32` PLE (`10.73 GiB` shared-`mmap` RAM-resident) + DFlash2 (`k=7`) · Wave 4 SM75 Clean-Room `Q4-BMS` KV (`288 B/tok`) + `FP8 E4M3` QSA Indexer (`32 B/tok`) · Based on [`weicj/vLLM-2080Ti-Definitive`](https://github.com/weicj/vLLM-2080Ti-Definitive) (`v0.3.4` / vLLM `v0.34.0`)*
