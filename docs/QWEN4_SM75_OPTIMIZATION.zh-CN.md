@@ -152,3 +152,63 @@ IMAGE=vllm-local:wave7 GPU_DEVICES="$GPU_DEVICES" \
 ```
 
 前四个 SM75 开关分别在形状匹配时启用 GDN、MoE、超连接和 DFlash2 选择器优化。后两个开关启用 PLE 辅助流和页预读。Wave 7 在行号到达 CPU 后、原生取行前提示系统预读对应页面，沿用最多 512 个 NF4 行号的小批量分支。大批量取行保持原样。单测预读收益时，保持镜像不变，仅将 `SM75_PLE_READAHEAD` 改为 `0`。恢复标准版本时，改回原镜像并取消这六个开关。
+
+## 双卡 SM75 的 Wave 8 试验镜像
+
+按上节准备 Wave 7 镜像后，从仓库根目录构建。Wave 8 编译 GDN 预取、超连接解码和预填扩展，复用 Wave 7 镜像中已有的 CUTLASS 头文件。对照原版 Wave 7 时请使用提交 `0c705f8794` 构建。当前分支也优化了 Wave 7 共用的解码源码，重新构建该镜像会包含这项修改。
+
+```bash
+docker build -f docker/sm75/qwen4/wave8/Dockerfile \
+  --build-arg BASE_IMAGE=vllm-local:wave7 -t vllm-local:wave8 .
+```
+
+沿用 Wave 7 的启动命令，将镜像改为 `IMAGE=vllm-local:wave8`，另加 `SM75_HC_SP=1` 可启用 DFlash2 下的双卡分摊。冷测使用独立 SSD 缓存目录，保持 1M 上限、4,096 批次上限、NF4 PLE 和草稿模型一致。回退时选择原镜像并取消 `SM75_HC_SP`。
+
+- 在 SM75 上，每卡 8 个查询头、16 个值头的对齐 FP16 D128 输入走新的 GDN 预取。每个线程更新两列并预读下一个 token。其余形状沿用原分派。
+- `SM75_HC_FUSE=1` 启用超连接解码优化。在保留原始 FP8 权重的 4,032 行或 2,016 行计算中，融合上投影与门控，使用 FP32 累加。预填解包后重排权重，在进入门控前保持原有 FP16 舍入。
+- `SM75_HC_SP=1` 传递 `--enable-hc-sp`。本次新增支持的组合为 Qwen4 MoE、compressed-tensors、TP2、PP1、4 × 2,048 且秩为 256 的超连接、DFlash2 注意力混合特征，关闭 MoE 序列并行。仅在完整的 4,032 行计算中分摊超连接，PLE 和草稿特征采集前聚合。其他步骤含解码验证恢复全规约。开启分摊时继续拒绝均值特征源。
+
+独立测试需要一张空闲 SM75 卡。原版和候选版 GDN 扩展必须使用不同路径。HTTP 测试访问启用分摊的隔离服务，覆盖长短混跑。将 `TEST_URL` 设为服务根地址。
+
+```bash
+site=/usr/local/lib/python3.12/dist-packages
+tmp=$(mktemp -d)
+container=$(docker create vllm-local:wave7)
+docker cp "$container:$site/flash_qla_legacy_gdn.so" "$tmp/"
+docker rm "$container"
+docker run --rm --network none --gpus "device=$TEST_GPU" \
+  -v "$tmp:/baseline:ro" -v "$PWD/tests/standalone_tests:/tests:ro" \
+  --entrypoint python3 vllm-local:wave8 /tests/test_sm75_gdn_prefetch.py \
+  /baseline/flash_qla_legacy_gdn.so "$site/flash_qla_legacy_gdn.so"
+docker run --rm --network none --gpus "device=$TEST_GPU" \
+  -e SM75_HC_FUSE=1 -v "$PWD/tests/standalone_tests:/tests:ro" \
+  --entrypoint python3 vllm-local:wave8 /tests/test_sm75_hc_prefill.py
+python3 tests/standalone_tests/test_sm75_hc_sp.py --base-url "$TEST_URL"
+```
+
+### v33 DPO 冷测
+
+两张 22 GB RTX 2080 Ti 通过 NVLink 连接，TP2，单卡功耗上限 280 W，散热设置相同。Qwen4-35B-A3B v33 DPO 使用 W4A16 专家、W8A16 稠密层、NF4 PLE、Q4-BMS KV、FP8 索引、DFlash2-Agent 每轮七个贪心草稿，未启用 MTP，关闭思考，温度为零。上下文上限 1,048,576。Wave 8 启用超连接分摊。两版镜像先后运行，每版内每种长度各四道合成日志题，按 AB/BA/BA/AB 顺序交错切换原 QSA 和 #5。#5 为单独改动（`5873ac5c77`，暂存上限 28,224 token），本镜像未包含。
+
+| 版本 | 34k tok/s | 首字秒数 | 变化 | 113k tok/s | 首字秒数 | 变化 |
+|---|---:|---:|---:|---:|---:|---:|
+| Wave 7 | 6,265 | 5.442 | — | 5,986 | 18.926 | — |
+| Wave 7 + #5 | 6,613 | 5.156 | +5.55% | 6,135 | 18.463 | +2.44% |
+| Wave 8 | 7,098 | 4.803 | +13.31% | 6,780 | 16.713 | +13.26% |
+| Wave 8 + #5 | 7,555 | 4.513 | +20.59% | 6,981 | 16.224 | +16.45% |
+
+表中为串行 HTTP 流式请求的中位数。每条请求使用独立缓存盐，缓存命中为零，请求前后 PLE 均完全驻留。预填以输入 token 数除以首段非空内容等待时间估算，变化取逐题相对 Wave 7 吞吐增幅的中位数。各题要求找出三个标记，113k 另要求编写 Python 提取函数。32 条回答均按序找回标记。
+
+短题解码按输出 token 数减一除以首末段内容的时间差估算。中文中位数为 132.3 → 132.3 tok/s（每版 12 条），Python 为 402.2 → 397.4（每版四条）。生成内容有差异，这组样本不足以证明解码提速或模型质量等价。
+
+### 选择草稿长度
+
+启动后端前可将 `DFLASH2_DRAFT_TOKENS` 设为 3、5 或 7，默认保留 7。另用同配置 Wave 8 镜像、原 QSA 和超连接分摊独立复测，去掉了 QSA 切换脚本。每档六道中文和两道 Python 题各测两次，另测两条冷日志。表中均为 tok/s 中位数。
+
+| 草稿数 | 中文解码 | Python 解码 | 34k 预填 |
+|---|---:|---:|---:|
+| 3 | 144.4 | 289.9 | 7,206 |
+| 5 | 138.9 | 366.6 | 7,204 |
+| 7 | 135.4 | 398.6 | 7,190 |
+
+三草稿有利于中文，代价是代码生成变慢。三草稿且 `SM75_HC_SP=1`、`Q4BMS_KV=1`、`INDEXER_FP8=1` 时，启动脚本传递 `--block-size 4032` 来匹配分摊内核。自动选择的 3,840 行错过了该路径，同两题为 6,506 tok/s。显式 4,032 行也通过了长短混跑，重复 35,874 token 的请求命中 32,256 token。仅七草稿实测了接近百万的单条输入，实际 999,897 token，零缓存命中，三个标记均以准确 JSON 返回。对比不同配置时请分开 SSD 缓存目录。

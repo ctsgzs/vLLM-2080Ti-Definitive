@@ -1,0 +1,54 @@
+--- a/vllm/models/qwen4_exp/nvidia/hyperconnection.py
++++ b/vllm/models/qwen4_exp/nvidia/hyperconnection.py
+@@ -33,4 +33,9 @@
+     _sm75_decode_ext = None
+
++try:
++    import _qwen4_sm75_hc_prefill as _sm75_hc_prefill
++except ImportError:
++    _sm75_hc_prefill = None
++
+
+ def _sm75_hc_fuse_enabled() -> bool:
+@@ -207,4 +212,41 @@
+         ):
+             return hc_up_gate_mix(lowrank, xn, self.input_mix_weight_up.weight)
++        up = self.input_mix_weight_up
++        if (
++            self._use_sm75_hc_fuse
++            and _sm75_hc_prefill is not None
++            and xn.shape[0] in (4032, 2016)
++            and self.hc_lowrank == 256
++            and type(up) is ReplicatedLinear  # Keep LoRA and other wrappers intact.
++            and getattr(up, "_sm75_hc_up_bypass_marlin", False)
++            and not torch.compiler.is_compiling()
++            and not torch.backends.cuda.matmul.allow_fp16_accumulation
++        ):
++            raw = up._sm75_w_up_fp8_u8
++            scale = up._sm75_w_up_scale_f32
++            if (
++                raw.shape == (8192, 256)
++                and raw.dtype == torch.uint8
++                and raw.is_contiguous()
++                and scale.shape == (8192,)
++                and scale.dtype == torch.float32
++                and xn.is_cuda
++                and xn.device == lowrank.device == raw.device == scale.device
++                and xn.shape == (xn.shape[0], 8192)
++                and lowrank.shape == (xn.shape[0], 256)
++                and lowrank.dtype == xn.dtype == torch.float16
++                and lowrank.is_contiguous() and xn.is_contiguous()
++                and lowrank.data_ptr() % 16 == xn.data_ptr() % 16 == 0
++            ):
++                # Match Wave 7 FP16 unpack, then group the four gates of each
++                # 16-feature tile. Decode keeps the original row-major FP8.
++                w = raw.view(torch.float8_e4m3fn).half() * scale.half()[:, None]
++                packed = (
++                    w.view(4, 128, 4, 2, 2, 256)
++                    .permute(1, 0, 3, 2, 4, 5)
++                    .contiguous()
++                    .view(8192, 256)
++                )
++                return _sm75_hc_prefill.up_gate_mix(lowrank, xn, packed)
+         gate = self.input_mix_weight_up(lowrank)  # [M, D]
+         return hc_gate_mix(xn, gate, self.hc_count)

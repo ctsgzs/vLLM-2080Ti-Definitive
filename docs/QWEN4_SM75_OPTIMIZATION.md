@@ -156,3 +156,63 @@ IMAGE=vllm-local:wave7 GPU_DEVICES="$GPU_DEVICES" \
 ```
 
 The first four SM75 switches enable the GDN, MoE, hyper-connection and DFlash2 selector paths for compatible shapes. The last two enable the PLE auxiliary stream and page hints. Wave 7 requests pages after the row IDs reach the CPU, before the native gather of at most 512 NF4 row IDs. Large gathers stay on the existing path. To isolate the effect of read-ahead, keep the same image and change only `SM75_PLE_READAHEAD` to `0`. To return to the standard build select the original image and unset the six switches.
+
+## Experimental Wave 8 on dual SM75
+
+Build from the repository root after the Wave 7 image described above. Wave 8 compiles the local SM75 GDN prefetch kernel and the HC decode and prefill extensions. It uses the CUTLASS headers bundled with the Wave 7 image. To reproduce the original Wave 7 decode binary for comparison, build it at commit `0c705f8794`. The current tree also optimizes the shared Wave 7 decode source when rebuilt.
+
+```bash
+docker build -f docker/sm75/qwen4/wave8/Dockerfile \
+  --build-arg BASE_IMAGE=vllm-local:wave7 -t vllm-local:wave8 .
+```
+
+Use the Wave 7 launch command with `IMAGE=vllm-local:wave8` and add `SM75_HC_SP=1` for the optional DFlash2 split. Use a separate SSD cache directory for a cold comparison. Keep the same 1M setup, 4,096 batch limit, NF4 PLE and draft. Return to the previous image and unset `SM75_HC_SP` to roll back.
+
+- The image enables GDN prefetch for aligned FP16 D128 inputs on SM75 with eight query and sixteen value heads per GPU. Each thread updates two columns and preloads the next token. Other shapes keep the previous dispatch.
+- `SM75_HC_FUSE=1` enables the HC decode path and the FP32-accumulating fused up projection and gate for 4,032 or 2,016 rows of the raw FP8 bypass. The prefill path rearranges weights after unpacking and keeps the original FP16 rounding before the gate.
+- `SM75_HC_SP=1` passes `--enable-hc-sp`. The newly supported combination is Qwen4 MoE, compressed-tensors, TP2, PP1, HC 4 × 2,048 with rank 256, DFlash2 attention-mix features, and no MoE sequence parallelism. Split HC across the two GPUs for a complete 4,032-row step, gather before PLE and draft capture, and restore all-reduce for other steps including verification. The mean feature source remains unsupported with the split.
+
+Use a free SM75 GPU for the standalone tests. The original and candidate GDN extensions must have separate paths. The HTTP test runs against the isolated server started with the split enabled and exercises mixed lengths. Set `TEST_URL` to its root URL.
+
+```bash
+site=/usr/local/lib/python3.12/dist-packages
+tmp=$(mktemp -d)
+container=$(docker create vllm-local:wave7)
+docker cp "$container:$site/flash_qla_legacy_gdn.so" "$tmp/"
+docker rm "$container"
+docker run --rm --network none --gpus "device=$TEST_GPU" \
+  -v "$tmp:/baseline:ro" -v "$PWD/tests/standalone_tests:/tests:ro" \
+  --entrypoint python3 vllm-local:wave8 /tests/test_sm75_gdn_prefetch.py \
+  /baseline/flash_qla_legacy_gdn.so "$site/flash_qla_legacy_gdn.so"
+docker run --rm --network none --gpus "device=$TEST_GPU" \
+  -e SM75_HC_FUSE=1 -v "$PWD/tests/standalone_tests:/tests:ro" \
+  --entrypoint python3 vllm-local:wave8 /tests/test_sm75_hc_prefill.py
+python3 tests/standalone_tests/test_sm75_hc_sp.py --base-url "$TEST_URL"
+```
+
+### Cold comparison on v33 DPO
+
+Two 22 GB RTX 2080 Ti GPUs over NVLink, TP2, 280 W limit per card and the same cooling setting. Qwen4-35B-A3B v33 DPO used W4A16 experts, W8A16 dense layers, NF4 PLE, Q4-BMS KV, FP8 indexer, DFlash2-Agent with seven greedy drafts, no MTP, thinking off and temperature zero. The context limit was 1,048,576. Wave 8 enabled HC splitting. The two images ran sequentially. Within each image, four synthetic log prompts per length alternated original and #5 QSA in AB/BA/BA/AB order. #5 is a separate change (`5873ac5c77`, staging enabled up to 28,224 tokens) and is not included in this image.
+
+| Variant | 34k tok/s | TTFT (s) | Change | 113k tok/s | TTFT (s) | Change |
+|---|---:|---:|---:|---:|---:|---:|
+| Wave 7 | 6,265 | 5.442 | — | 5,986 | 18.926 | — |
+| Wave 7 + #5 | 6,613 | 5.156 | +5.55% | 6,135 | 18.463 | +2.44% |
+| Wave 8 | 7,098 | 4.803 | +13.31% | 6,780 | 16.713 | +13.26% |
+| Wave 8 + #5 | 7,555 | 4.513 | +20.59% | 6,981 | 16.224 | +16.45% |
+
+Medians from single streaming HTTP requests with distinct cache salts, zero cached tokens and complete PLE residency before and after each request. Throughput estimates divide input tokens by time to first nonempty content. Changes are medians of per-prompt throughput ratios against Wave 7. Each prompt requested three markers, plus a Python extractor at 113k. All 32 responses returned the markers in order.
+
+Short-prompt median decode estimates were 132.3 → 132.3 tok/s for Chinese (12 requests per image) and 402.2 → 397.4 for Python (four per image), using output tokens minus one divided by the first-to-last content interval. Generated texts differed. These samples do not establish a decode gain or equivalent model quality.
+
+### Choosing a draft length
+
+Set `DFLASH2_DRAFT_TOKENS` to 3, 5 or 7 before starting the backend. The default remains 7. In separate Wave 8 runs with the same settings as above, original QSA and HC splitting, we used six Chinese and two Python tasks twice each, plus two cold log prompts. All numbers are medians in tok/s. These runs used the unmodified Wave 8 image without the QSA comparison harness.
+
+| Drafts | Chinese decode | Python decode | 34k prefill |
+|---|---:|---:|---:|
+| 3 | 144.4 | 289.9 | 7,206 |
+| 5 | 138.9 | 366.6 | 7,204 |
+| 7 | 135.4 | 398.6 | 7,190 |
+
+Three drafts favored Chinese at a cost to code generation. With three drafts, `SM75_HC_SP=1`, `Q4BMS_KV=1` and `INDEXER_FP8=1`, the launcher passes `--block-size 4032` to match the split kernel. Automatic selection chose 3,840 and missed that path (6,506 tok/s on the same two prompts). The explicit 4,032-row run also completed mixed requests and reused 32,256 cached tokens out of 35,874 on repeat. Only seven drafts were exercised with a near-million-token prompt (999,897 input tokens, zero cache hits, three markers recovered in exact JSON). Keep separate SSD cache directories when comparing configurations.

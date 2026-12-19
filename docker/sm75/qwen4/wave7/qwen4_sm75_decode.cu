@@ -813,8 +813,16 @@ __global__ __launch_bounds__(256, 4) void sm75_hc_combine_norm_kernel(
 // Each CTA uses 4 warps (128 threads) with float4 (16B) coalesced loads + 8-way split-K reduce.
 constexpr int kHcDownSplitK = 8;
 constexpr int kHcDownMaxRowTiles = 32;
-__device__ float g_sm75_hc_down_partial[kHcDownMaxRowTiles][kHcDownSplitK][16][kHcMaxM];
+// Keep the 16 output columns contiguous for the split-K writes and reads.
+__device__ float g_sm75_hc_down_partial[kHcDownMaxRowTiles][kHcDownSplitK][kHcMaxM][16];
 __device__ unsigned g_sm75_hc_down_done[kHcDownMaxRowTiles];
+
+// For a fixed MMA output each store sees 8 columns x 4 alternate rows.
+// XOR the row-pair bits into the bank index so these 32 lanes hit 32 banks.
+// Adjacent rows still cover one 32-word segment for the reduction.
+__device__ __forceinline__ int hc_tile_idx(int col, int row) {
+  return (row * 16 + col) ^ ((row & 6) << 2);
+}
 
 template <int NTILES>
 __global__ __launch_bounds__(128, 4) void sm75_hc_down_silu_tc_kernel(
@@ -876,16 +884,16 @@ __global__ __launch_bounds__(128, 4) void sm75_hc_down_silu_tc_kernel(
     }
   }
 
-  __shared__ float s_red[4][16][NTILES * 8];
-  s_red[warp][grp][t4 * 2] = d0_0;
-  s_red[warp][grp][t4 * 2 + 1] = d0_1;
-  s_red[warp][grp + 8][t4 * 2] = d0_2;
-  s_red[warp][grp + 8][t4 * 2 + 1] = d0_3;
+  __shared__ float s_red[4][NTILES * 8 * 16];
+  s_red[warp][hc_tile_idx(grp, t4 * 2)] = d0_0;
+  s_red[warp][hc_tile_idx(grp, t4 * 2 + 1)] = d0_1;
+  s_red[warp][hc_tile_idx(grp + 8, t4 * 2)] = d0_2;
+  s_red[warp][hc_tile_idx(grp + 8, t4 * 2 + 1)] = d0_3;
   if constexpr (NTILES == 2) {
-    s_red[warp][grp][8 + t4 * 2] = d1_0;
-    s_red[warp][grp][8 + t4 * 2 + 1] = d1_1;
-    s_red[warp][grp + 8][8 + t4 * 2] = d1_2;
-    s_red[warp][grp + 8][8 + t4 * 2 + 1] = d1_3;
+    s_red[warp][hc_tile_idx(grp, 8 + t4 * 2)] = d1_0;
+    s_red[warp][hc_tile_idx(grp, 8 + t4 * 2 + 1)] = d1_1;
+    s_red[warp][hc_tile_idx(grp + 8, 8 + t4 * 2)] = d1_2;
+    s_red[warp][hc_tile_idx(grp + 8, 8 + t4 * 2 + 1)] = d1_3;
   }
   __syncthreads();
 
@@ -893,8 +901,10 @@ __global__ __launch_bounds__(128, 4) void sm75_hc_down_silu_tc_kernel(
   for (int idx = tid; idx < total_out; idx += 128) {
     const int m = idx >> 4;
     const int rl = idx & 15;
-    float s = s_red[0][rl][m] + s_red[1][rl][m] + s_red[2][rl][m] + s_red[3][rl][m];
-    g_sm75_hc_down_partial[row_tile][sk][rl][m] = s;
+    const int tile_idx = hc_tile_idx(rl, m);
+    float s = s_red[0][tile_idx] + s_red[1][tile_idx] +
+              s_red[2][tile_idx] + s_red[3][tile_idx];
+    g_sm75_hc_down_partial[row_tile][sk][m][rl] = s;
   }
 
   __threadfence();
@@ -916,7 +926,7 @@ __global__ __launch_bounds__(128, 4) void sm75_hc_down_silu_tc_kernel(
       float s = 0.0f;
 #pragma unroll
       for (int sk_i = 0; sk_i < kHcDownSplitK; ++sk_i) {
-        s += __ldcg(&g_sm75_hc_down_partial[row_tile][sk_i][rl][m]);
+        s += __ldcg(&g_sm75_hc_down_partial[row_tile][sk_i][m][rl]);
       }
       if (out_row < R) {
         lowrank_out[(long long)m * R + out_row] = __float2half_rn(fast_silu(s * 0.25f));
@@ -946,18 +956,9 @@ __global__ __launch_bounds__(128, 4) void sm75_hc_up_gate_mix_tc_kernel(
   const int grp = lane >> 2;  // 0..7
   const int t4 = lane & 3;    // 0..3
 
-  __shared__ half s_lr[NTILES * 8][256];
-  const int total_lr = (NTILES * 8) * R;
-  for (int idx = tid * 8; idx < total_lr; idx += 128 * 8) {
-    const int m = idx / R;
-    const int r = idx - m * R;
-    float4 v = {0.f, 0.f, 0.f, 0.f};
-    if (m < M) {
-      v = __ldg(reinterpret_cast<const float4*>(lowrank + (long long)m * lr_stride + r));
-    }
-    *reinterpret_cast<float4*>(&s_lr[m][r]) = v;
-  }
-  __syncthreads();
+  // The low-rank input fits in L1. Read it directly in each warp.
+  const half* lr0 = grp < M ? lowrank + (long long)grp * lr_stride : nullptr;
+  const half* lr1 = grp + 8 < M ? lowrank + (long long)(grp + 8) * lr_stride : nullptr;
 
   const int j_base = blockIdx.x * 16;
   const int j0 = j_base + grp;
@@ -975,15 +976,15 @@ __global__ __launch_bounds__(128, 4) void sm75_hc_up_gate_mix_tc_kernel(
     for (int k = 0; k < R; k += 64) {
       const uint4 q0 = __ldg(reinterpret_cast<const uint4*>(w0 + k) + t4);
       const uint4 q1 = __ldg(reinterpret_cast<const uint4*>(w1 + k) + t4);
-      const float4 b0_lo = *reinterpret_cast<const float4*>(&s_lr[grp][k + t4 * 16]);
-      const float4 b0_hi = *reinterpret_cast<const float4*>(&s_lr[grp][k + t4 * 16 + 8]);
+      const float4 b0_lo = lr0 ? __ldg(reinterpret_cast<const float4*>(lr0 + k + t4 * 16)) : make_float4(0.f, 0.f, 0.f, 0.f);
+      const float4 b0_hi = lr0 ? __ldg(reinterpret_cast<const float4*>(lr0 + k + t4 * 16 + 8)) : make_float4(0.f, 0.f, 0.f, 0.f);
       const uint32_t* b0v0 = reinterpret_cast<const uint32_t*>(&b0_lo);
       const uint32_t* b0v1 = reinterpret_cast<const uint32_t*>(&b0_hi);
 
       float4 b1_lo = {0.f, 0.f, 0.f, 0.f}, b1_hi = {0.f, 0.f, 0.f, 0.f};
       if constexpr (NTILES == 2) {
-        b1_lo = *reinterpret_cast<const float4*>(&s_lr[grp + 8][k + t4 * 16]);
-        b1_hi = *reinterpret_cast<const float4*>(&s_lr[grp + 8][k + t4 * 16 + 8]);
+        b1_lo = lr1 ? __ldg(reinterpret_cast<const float4*>(lr1 + k + t4 * 16)) : make_float4(0.f, 0.f, 0.f, 0.f);
+        b1_hi = lr1 ? __ldg(reinterpret_cast<const float4*>(lr1 + k + t4 * 16 + 8)) : make_float4(0.f, 0.f, 0.f, 0.f);
       }
       const uint32_t* b1v0 = reinterpret_cast<const uint32_t*>(&b1_lo);
       const uint32_t* b1v1 = reinterpret_cast<const uint32_t*>(&b1_hi);
@@ -1027,11 +1028,11 @@ __global__ __launch_bounds__(128, 4) void sm75_hc_up_gate_mix_tc_kernel(
       const float4 wa1 = __ldg(reinterpret_cast<const float4*>(w1 + k) + t4);
       const uint32_t* a0v = reinterpret_cast<const uint32_t*>(&wa0);
       const uint32_t* a1v = reinterpret_cast<const uint32_t*>(&wa1);
-      const float4 b0_f4 = *reinterpret_cast<const float4*>(&s_lr[grp][k + t4 * 8]);
+      const float4 b0_f4 = lr0 ? __ldg(reinterpret_cast<const float4*>(lr0 + k + t4 * 8)) : make_float4(0.f, 0.f, 0.f, 0.f);
       const uint32_t* b0v = reinterpret_cast<const uint32_t*>(&b0_f4);
       float4 b1_f4 = {0.f, 0.f, 0.f, 0.f};
       if constexpr (NTILES == 2) {
-        b1_f4 = *reinterpret_cast<const float4*>(&s_lr[grp + 8][k + t4 * 8]);
+        b1_f4 = lr1 ? __ldg(reinterpret_cast<const float4*>(lr1 + k + t4 * 8)) : make_float4(0.f, 0.f, 0.f, 0.f);
       }
       const uint32_t* b1v = reinterpret_cast<const uint32_t*>(&b1_f4);
 #pragma unroll
@@ -1047,34 +1048,35 @@ __global__ __launch_bounds__(128, 4) void sm75_hc_up_gate_mix_tc_kernel(
   const float sc0 = IsFP8 ? (__ldg(w_scale + row0) * 256.0f) : 1.0f;
   const float sc1 = IsFP8 ? (__ldg(w_scale + row1) * 256.0f) : 1.0f;
 
-  __shared__ float s_mix[4][NTILES * 8][16];
+  // Permute groups of eight bank addresses for the four MMA lanes.
+  __shared__ float s_mix[4][NTILES * 8 * 16];
   const int m0_a = t4 * 2;
   const int m0_b = t4 * 2 + 1;
   if (m0_a < M) {
-    s_mix[warp][m0_a][grp] =
+    s_mix[warp][hc_tile_idx(grp, m0_a)] =
         fast_sigmoid(d0_0 * sc0) * __half2float(__ldg(xn + (long long)m0_a * xn_stride + row0));
-    s_mix[warp][m0_a][grp + 8] =
+    s_mix[warp][hc_tile_idx(grp + 8, m0_a)] =
         fast_sigmoid(d0_2 * sc1) * __half2float(__ldg(xn + (long long)m0_a * xn_stride + row1));
   }
   if (m0_b < M) {
-    s_mix[warp][m0_b][grp] =
+    s_mix[warp][hc_tile_idx(grp, m0_b)] =
         fast_sigmoid(d0_1 * sc0) * __half2float(__ldg(xn + (long long)m0_b * xn_stride + row0));
-    s_mix[warp][m0_b][grp + 8] =
+    s_mix[warp][hc_tile_idx(grp + 8, m0_b)] =
         fast_sigmoid(d0_3 * sc1) * __half2float(__ldg(xn + (long long)m0_b * xn_stride + row1));
   }
   if constexpr (NTILES == 2) {
     const int m1_a = 8 + t4 * 2;
     const int m1_b = 8 + t4 * 2 + 1;
     if (m1_a < M) {
-      s_mix[warp][m1_a][grp] =
+      s_mix[warp][hc_tile_idx(grp, m1_a)] =
           fast_sigmoid(d1_0 * sc0) * __half2float(__ldg(xn + (long long)m1_a * xn_stride + row0));
-      s_mix[warp][m1_a][grp + 8] =
+      s_mix[warp][hc_tile_idx(grp + 8, m1_a)] =
           fast_sigmoid(d1_2 * sc1) * __half2float(__ldg(xn + (long long)m1_a * xn_stride + row1));
     }
     if (m1_b < M) {
-      s_mix[warp][m1_b][grp] =
+      s_mix[warp][hc_tile_idx(grp, m1_b)] =
           fast_sigmoid(d1_1 * sc0) * __half2float(__ldg(xn + (long long)m1_b * xn_stride + row0));
-      s_mix[warp][m1_b][grp + 8] =
+      s_mix[warp][hc_tile_idx(grp + 8, m1_b)] =
           fast_sigmoid(d1_3 * sc1) * __half2float(__ldg(xn + (long long)m1_b * xn_stride + row1));
     }
   }
@@ -1084,7 +1086,9 @@ __global__ __launch_bounds__(128, 4) void sm75_hc_up_gate_mix_tc_kernel(
   for (int idx = tid; idx < total_out; idx += 128) {
     const int m = idx >> 4;
     const int jl = idx & 15;
-    const float sum = s_mix[0][m][jl] + s_mix[1][m][jl] + s_mix[2][m][jl] + s_mix[3][m][jl];
+    const int tile_idx = hc_tile_idx(jl, m);
+    const float sum = s_mix[0][tile_idx] + s_mix[1][tile_idx] +
+                      s_mix[2][tile_idx] + s_mix[3][tile_idx];
     block_in_out[(long long)m * out_stride + j_base + jl] = __float2half_rn(sum * 0.25f);
   }
 }

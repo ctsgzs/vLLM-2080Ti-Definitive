@@ -1,0 +1,215 @@
+--- a/vllm/model_executor/models/config.py
++++ b/vllm/model_executor/models/config.py
+@@ -1421,7 +1421,16 @@
+                 )
+                 and parallel_config.pipeline_parallel_size == 1
+                 and parallel_config.tensor_parallel_size in (2, 4)
+-                and not parallel_config.enable_hc_sp
++                and (
++                    not parallel_config.enable_hc_sp
++                    or (
++                        parallel_config.tensor_parallel_size == 2
++                        and model_config.quantization == "compressed-tensors"
++                        and text_config.hc_count == 4
++                        and text_config.hidden_size == 2048
++                        and text_config.hc_lowrank == 256
++                    )
++                )
+                 and not parallel_config.use_sequence_parallel_moe
+                 and draft is not None
+                 and draft.architectures == ["DFlash2DraftModel"]
+--- a/vllm/models/qwen4_exp/nvidia/model.py
++++ b/vllm/models/qwen4_exp/nvidia/model.py
+@@ -13,7 +13,7 @@
+
+ from vllm import envs
+ from vllm.config import VllmConfig
+-from vllm.distributed import get_pp_group
++from vllm.distributed import get_pp_group, tensor_model_parallel_all_reduce
+ from vllm.forward_context import get_forward_context, is_forward_context_available
+ from vllm.model_executor.layers.fusion.mm_input_norm import build_mm_input_norm
+ from vllm.model_executor.layers.logits_processor import LogitsProcessor
+@@ -195,6 +195,12 @@
+     return config.indexer_budget + config.indexer_compress_ratio
+
+
++def _split_hc(enabled: bool, full_chunk_only: bool, positions: torch.Tensor) -> bool:
++    # The SM75 DFlash2 route benefits on the full aligned chunk. On the
++    # eight-row verification graph a second collective costs more than it saves.
++    return enabled and (not full_chunk_only or positions.shape[-1] == 4032)
++
++
+ class Qwen4ExpDecoderLayer(nn.Module):
+     def __init__(
+         self,
+@@ -211,6 +217,11 @@
+         self.layer_type = layer_type
+         # MoE SP also enables HC SP, while HC SP can be enabled independently.
+         self.use_hc_sequence_parallel = is_hc_sequence_parallel_enabled(vllm_config)
++        self._hc_sp_full_chunk_only = (
++            self.use_hc_sequence_parallel
++            and vllm_config.speculative_config is not None
++            and vllm_config.speculative_config.method == "dflash"
++        )
+         self.layer_idx = extract_layer_index(prefix)
+         self.use_sequence_parallel = (
+             vllm_config.parallel_config.use_sequence_parallel_moe
+@@ -229,7 +240,10 @@
+                 layer_idx=self.layer_idx,
+                 ple_dense_layer_id=ple_dense_layer_id,
+                 prefix=f"{prefix}.ple",
+-                use_sequence_parallel=self.use_hc_sequence_parallel,
++                # PLE must see full rows even when adjacent batches switch mode.
++                use_sequence_parallel=(
++                    self.use_hc_sequence_parallel and not self._hc_sp_full_chunk_only
++                ),
+             )
+
+         if layer_type == "linear_attention":
+@@ -307,6 +321,9 @@
+     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+         if prev_block_output is None:
+             assert prev_injection is None
++        split = _split_hc(
++            self.use_hc_sequence_parallel, self._hc_sp_full_chunk_only, positions
++        )
+         attn_hc = self.attn_hyper_connection
+         if self.ple is not None:
+             # PLE adds directly to the multi-stream state, so pending HC state
+@@ -319,12 +336,16 @@
+
+             if input_ids is None or query_start_loc is None or ngram_context is None:
+                 raise RuntimeError("PLE inputs were not prepared")
++            if split and self._hc_sp_full_chunk_only:
++                hidden_states = sp_all_gather(hidden_states)[: positions.shape[-1]]
+             hidden_states = self.ple(
+                 hidden_states,
+                 input_ids,
+                 query_start_loc,
+                 ngram_context,
+             )
++            if split and self._hc_sp_full_chunk_only:
++                hidden_states = sp_shard(hidden_states)
+
+         # Fuse a pending combine with this HC module's mix when possible.
+         if prev_block_output is not None:
+@@ -334,7 +355,7 @@
+         else:
+             hidden_states, block_input, injection = attn_hc.mix(hidden_states)
+
+-        if self.use_hc_sequence_parallel:
++        if split:
+             # Positions retain the full token axis for both text and MRoPE inputs.
+             block_input = sp_all_gather(block_input)[: positions.shape[-1]]
+         if dflash_aux_states is not None:
+@@ -350,8 +371,12 @@
+             raise ValueError("Invalid layer_type")
+
+         mlp_hc = self.mlp_hyper_connection
+-        if self.use_hc_sequence_parallel:
++        if split:
+             attn_out = sp_reduce_scatter(attn_out)
++        elif self._hc_sp_full_chunk_only:
++            # The row-parallel projections were built without reduction.
++            # Restore the normal TP result on replicated steps.
++            attn_out = tensor_model_parallel_all_reduce(attn_out)
+         hidden_states, block_input, injection = mlp_hc.combine_and_mix(
+             hidden_states, attn_out, injection
+         )
+@@ -359,16 +384,21 @@
+             # MoE consumes local tokens and returns complete local outputs.
+             mlp_out = self.mlp(block_input, already_sequence_parallel=True)
+         else:
+-            if self.use_hc_sequence_parallel:
++            if split:
+                 block_input = sp_all_gather(block_input)[: positions.shape[-1]]
+             mlp_out = self.mlp(block_input)
+-            if self.use_hc_sequence_parallel:
++            if split:
+                 assert isinstance(self.mlp, Qwen4ExpSparseMoeBlock)
+                 reduce_output = self.mlp.experts.moe_config.skip_final_all_reduce
+                 # Only sum partial outputs. Reduced outputs already include all ranks.
+                 mlp_out = (
+                     sp_reduce_scatter(mlp_out) if reduce_output else sp_shard(mlp_out)
+                 )
++            elif (
++                self._hc_sp_full_chunk_only
++                and self.mlp.experts.moe_config.skip_final_all_reduce
++            ):
++                mlp_out = tensor_model_parallel_all_reduce(mlp_out)
+         return hidden_states, mlp_out, injection
+
+
+@@ -434,6 +464,11 @@
+         )
+         # MoE SP also enables HC SP, while HC SP can be enabled independently.
+         self.use_hc_sequence_parallel = is_hc_sequence_parallel_enabled(vllm_config)
++        self._hc_sp_full_chunk_only = (
++            self.use_hc_sequence_parallel
++            and vllm_config.speculative_config is not None
++            and vllm_config.speculative_config.method == "dflash"
++        )
+         self.use_sequence_parallel = (
+             vllm_config.parallel_config.use_sequence_parallel_moe
+         )
+@@ -555,6 +590,9 @@
+         ngram_context: torch.Tensor | None = None,
+         deepstack_input_embeds: IntermediateTensors | None = None,
+     ) -> torch.Tensor | IntermediateTensors:
++        split = _split_hc(
++            self.use_hc_sequence_parallel, self._hc_sp_full_chunk_only, positions
++        )
+         if get_pp_group().is_first_rank:
+             if inputs_embeds is not None:
+                 hidden_states = inputs_embeds
+@@ -562,7 +600,7 @@
+                 if input_ids is None:
+                     raise ValueError("input_ids or inputs_embeds is required")
+                 hidden_states = self.embed_input_ids(input_ids)
+-            if self.use_hc_sequence_parallel:
++            if split:
+                 if (
+                     self.use_sequence_parallel
+                     and envs.VLLM_MOE_SKIP_PADDING
+@@ -625,7 +663,7 @@
+                 deepstack_embed = deepstack_input_embeds[
+                     f"deepstack_input_embeds_{layer_idx}"
+                 ]
+-                if self.use_hc_sequence_parallel:
++                if split:
+                     deepstack_embed = sp_shard(deepstack_embed)
+                 deepstack_embed = (
+                     deepstack_embed.unsqueeze(-2)
+@@ -672,7 +710,7 @@
+         multi_hidden, sample_hidden_states, _ = final_mixer.combine_and_mix(
+             hidden_states, block_output, injection
+         )
+-        if self.use_hc_sequence_parallel:
++        if split:
+             if self._mtp_hidden_buffer is not None:
+                 # Gather LM-head and MTP states together when both are needed.
+                 hidden_size = self.config.hidden_size
+@@ -1010,8 +1048,8 @@
+
+     def set_aux_hidden_state_layers(self, layers: tuple[int, ...]) -> None:
+         decoder = self.language_model.model
+-        if decoder.use_hc_sequence_parallel or get_pp_group().world_size != 1:
+-            raise ValueError("DFlash2 capture requires PP1 and replicated HC streams")
++        if get_pp_group().world_size != 1:
++            raise ValueError("DFlash2 capture requires PP1")
+         _feat_src = os.getenv("VLLM_DFLASH2_FEATURE_SOURCE", "").strip().lower()
+         if _feat_src == "attn_mix":
+             next_mix = True
+@@ -1021,6 +1059,12 @@
+             next_mix = (
+                 self.model_config.architecture == "Qwen4MoeForConditionalGeneration"
+             )
++        if decoder.use_hc_sequence_parallel:
++            # Only the attention mix is gathered before DFlash2 capture.
++            # Mean features would still contain just the local token shard.
++            spec = self.language_model.vllm_config.speculative_config
++            if not next_mix or spec is None or spec.method != "dflash":
++                raise ValueError("HC SP requires DFlash2 attention mix capture")
+         # RadixArk's Qwen4 draft reads the next layer's attention input mix.
+         # vLLM has already converted the checkpoint ids to those layer indices.
+         expected_layers = (20, 24, 28, 32, 36) if next_mix else (6, 16, 26, 36, 46)
