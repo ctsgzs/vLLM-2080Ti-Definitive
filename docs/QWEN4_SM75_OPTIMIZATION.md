@@ -234,3 +234,34 @@ Set `DFLASH2_DRAFT_TOKENS` to 3, 5 or 7 before starting the backend. The default
 | 7 | 135.4 | 398.6 | 7,190 |
 
 Three drafts favored Chinese at a cost to code generation. With three drafts, `SM75_HC_SP=1`, `Q4BMS_KV=1` and `INDEXER_FP8=1`, the launcher passes `--block-size 4032` to match the split kernel. Automatic selection chose 3,840 and missed that path (6,506 tok/s on the same two prompts). The explicit 4,032-row run also completed mixed requests and reused 32,256 cached tokens out of 35,874 on repeat. Only seven drafts were exercised with a near-million-token prompt (999,897 input tokens, zero cache hits, three markers recovered in exact JSON). Keep separate SSD cache directories when comparing configurations.
+
+## Optional Wave 9 QSA prefill kernel
+
+Build from the Wave 8 image above. Use the current branch throughout the build to include the #5 Q4-BMS staging path. The standalone test requires one free SM75 GPU.
+
+```bash
+docker build --network=none -f docker/sm75/qwen4/wave9/Dockerfile \
+  --build-arg BASE_IMAGE=vllm-local:wave8 -t vllm-local:wave9 .
+docker run --rm --network none --gpus "device=$TEST_GPU" \
+  -v "$PWD/tests/standalone_tests:/tests:ro" --entrypoint python3 \
+  vllm-local:wave9 /tests/test_sm75_qsa_index_logits.py
+```
+
+Use the Wave 8 launch command with `IMAGE=vllm-local:wave9`. Keep `SM75_HC_SP=1`, seven proposals, a separate SSD cache and the existing 32 MiB indexer budget. Return to the original image to roll back. The default build, launcher, model and serving API stay unchanged.
+
+The kernel fuses the index GEMM, FP16 rounding, ReLU and four-head FP32 sum. It avoids writing per-head intermediate scores to device memory. Paged reads, top-k and TP index exchange use the existing paths. Dispatch requires SM75 Qwen4, TP2, a full 4,032-row step, 4 × 128 index heads, compression ratio 4, a 32 MiB budget and aligned contiguous FP16 inputs. Each rank processes 2,016 rows starting with the third step, with 3,024 to 262,080 compressed keys in multiples of 1,008. The original cuBLAS rounding varies at some small sizes, so the first two steps, partial steps and other shapes use the existing path. The new scratch buffer holds only FP32 scores, in multiples of 32 rows up to 960 rows.
+
+### Measurements at 250 W
+
+Two 22 GiB RTX 2080 Ti GPUs with NVLink, TP2, 250 W per card and temperature-controlled fans. Qwen4-35B-A3B v33 DPO with W4A16 experts, W8A16 dense layers, NF4-g32 PLE, Q4-BMS KV, FP8 indexer, DFlash2-Agent with seven greedy proposals, no MTP, thinking off, temperature 0 and a 1,048,576-token limit.
+
+Only the index scoring path changed within one Wave 8 + #5 process. Four fixed log prompts per length alternated the original and fused versions in AB, BA, BA, AB order. Each request had a unique cache salt, zero hits and fully resident PLE. TTFT ran from request start to the first nonempty content chunk. Prefill is input tokens divided by TTFT. The table uses each version's medians and the ratio of median rates.
+
+| Input | Original tok/s | Wave 9 tok/s | Change | Original TTFT | Wave 9 TTFT |
+|---|---:|---:|---:|---:|---:|
+| 34K | 7,279 | 7,354 | +1.03% | 4.684 s | 4.636 s |
+| 113K | 6,704 | 6,973 | +4.01% | 16.900 s | 16.252 s |
+
+All eight pairs improved. Each GPU swept 260 full-step widths with an independent seed. FP32 scores including padding matched bit for bit. The top-k score values matched an independent sort on 24 captured inputs. Tied indices and ordering can vary even between runs of the original path. The four 34K pairs returned identical text. All four 113K pairs generated different Python text. Both paths recovered all markers. All eight snippets passed their generated tests and extracted the correct markers from the input logs.
+
+A separate run of the built Wave 9 image without the A/B switch measured 7,345 and 6,962 tok/s at 34K and 113K. It also passed mixed-length requests, warm prefix reuse, tool calling and a strict JSON schema check. The 999,897-token cold request reached 5,216 tok/s with 191.68 s TTFT. An earlier [same-day run](../README.md) on Wave 8 + #5 used the same input and settings and reached 3,982 tok/s with 251.10 s TTFT. The observed +31.0% is a single run per image. Both recovered all three markers inside a Markdown code fence and failed the raw JSON check on this prompt. No decode gain is claimed.

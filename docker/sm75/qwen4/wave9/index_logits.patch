@@ -1,0 +1,69 @@
+--- a/vllm/models/qwen4_exp/nvidia/ops/qsa_indexer.py
++++ b/vllm/models/qwen4_exp/nvidia/ops/qsa_indexer.py
+@@ -16,6 +16,11 @@
+     import _qsa_sm75_sparse
+ except ImportError:
+     _qsa_sm75_sparse = None
++
++try:
++    import _qwen4_sm75_index_logits
++except ImportError:
++    _qwen4_sm75_index_logits = None
+
+ _TOPK_WORKSPACE_BYTES = 1024 * 1024
+ _DECODE_BLOCK_N = 64
+@@ -817,7 +822,28 @@
+             pages = page_table[req_idx, :n_pages].long().clamp(0, k_cache.shape[0] - 1)
+             k_req = k_cache[pages].reshape(-1, head_dim)[:req_max_vis].contiguous()
+         logits_w = min(max(64, round_up(req_max_vis, 64)), max_cols)
+-        rows_per_chunk = max(1, min(256, max_logits_bytes // (logits_w * 12)))
++        # Wave 8's cuBLAS route can change rounding on other GEMM shapes.
++        # Match only the full TP2 chunks checked at its 32 MiB budget.
++        use_mma = (
++            _qwen4_sm75_index_logits is not None
++            and sharded
++            and tp_group.world_size == 2
++            and req_rows == 4032
++            and compress_ratio == 4
++            and max_logits_bytes == 32 * 1024 * 1024
++            and 3024 <= req_max_vis <= 262080
++            and req_max_vis % 1008 == 0
++            and logits_w == round_up(req_max_vis, 64)
++            and q.is_contiguous()
++            and k_req.is_contiguous()
++            and q.data_ptr() % 16 == 0
++            and k_req.data_ptr() % 16 == 0
++        )
++        if use_mma:
++            # Only FP32 logits occupy the buffer. Pack whole 32-row CTA tiles.
++            rows_per_chunk = min(960, max_logits_bytes // (logits_w * 4 * 32) * 32)
++        else:
++            rows_per_chunk = max(1, min(256, max_logits_bytes // (logits_w * 12)))
+         logits_buf = q.new_empty(
+             (min(rows_per_chunk, shard_end - shard_start), logits_w),
+             dtype=torch.float32,
+@@ -829,14 +855,17 @@
+         for cs in range(shard_start, shard_end, rows_per_chunk):
+             ce = min(cs + rows_per_chunk, shard_end)
+             c = ce - cs
+-            scores = torch.matmul(
+-                q[cs:ce].reshape(c * num_heads, head_dim), k_req_t
+-            )
+             logits_chunk = logits_buf[:c]
+-            logits_chunk[:, :req_max_vis] = (
+-                torch.relu(scores).view(c, num_heads, req_max_vis).sum(dim=1, dtype=torch.float32)
+-            )
+-            del scores
++            if use_mma:
++                _qwen4_sm75_index_logits.index_logits(q[cs:ce], k_req, logits_chunk)
++            else:
++                scores = torch.matmul(
++                    q[cs:ce].reshape(c * num_heads, head_dim), k_req_t
++                )
++                logits_chunk[:, :req_max_vis] = (
++                    torch.relu(scores).view(c, num_heads, req_max_vis).sum(dim=1, dtype=torch.float32)
++                )
++                del scores
+             _topk(
+                 logits_chunk,
+                 visible_blocks[cs:ce],

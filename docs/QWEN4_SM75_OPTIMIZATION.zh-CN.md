@@ -230,3 +230,34 @@ python3 tests/standalone_tests/test_sm75_hc_sp.py --base-url "$TEST_URL"
 | 7 | 135.4 | 398.6 | 7,190 |
 
 三草稿有利于中文，代价是代码生成变慢。三草稿且 `SM75_HC_SP=1`、`Q4BMS_KV=1`、`INDEXER_FP8=1` 时，启动脚本传递 `--block-size 4032` 来匹配分摊内核。自动选择的 3,840 行错过了该路径，同两题为 6,506 tok/s。显式 4,032 行也通过了长短混跑，重复 35,874 token 的请求命中 32,256 token。仅七草稿实测了接近百万的单条输入，实际 999,897 token，零缓存命中，三个标记均以准确 JSON 返回。对比不同配置时请分开 SSD 缓存目录。
+
+## Wave 9 可选 QSA 预填内核
+
+由上文的 Wave 8 镜像构建。下列命令使用当前分支的构建链，包含 #5 的 Q4-BMS 暂存路径。独立测试需一张空闲的 SM75 卡。
+
+```bash
+docker build --network=none -f docker/sm75/qwen4/wave9/Dockerfile \
+  --build-arg BASE_IMAGE=vllm-local:wave8 -t vllm-local:wave9 .
+docker run --rm --network none --gpus "device=$TEST_GPU" \
+  -v "$PWD/tests/standalone_tests:/tests:ro" --entrypoint python3 \
+  vllm-local:wave9 /tests/test_sm75_qsa_index_logits.py
+```
+
+沿用 Wave 8 的启动参数，改用 `IMAGE=vllm-local:wave9`。保留 `SM75_HC_SP=1`、七个草稿、独立 SSD 目录和原有 32 MiB 索引预算。换回原镜像即可回退。未改默认构建、启动器、模型或推理 API。
+
+新内核把索引打分的矩阵乘、FP16 舍入、ReLU、四头 FP32 求和合并，跳过将四个头的中间结果写回显存的步骤。复用原有分页读取、Top-K 和跨卡索引交换。融合路径只在 SM75 Qwen4、TP2、完整 4,032 行、4 × 128 索引头、压缩比 4、32 MiB 预算及对齐的连续 FP16 输入上启用。每卡 2,016 行，从第 3 片开始，压缩键数为 1,008 的整数倍，范围 3,024 至 262,080。原版 cuBLAS 在部分小尺寸上的舍入不同，因此前两片、尾片和未覆盖的形状保留原路径。融合后暂存只需 FP32 分数，按 32 行一组分块，最大 960 行。
+
+### 250 W 实测
+
+同一台双 RTX 2080 Ti 22 GiB 机器，NVLink TP2，单卡 250 W，风扇按温度调节。Qwen4-35B-A3B v33 DPO，W4A16 专家、W8A16 稠密层、NF4-g32 PLE、Q4-BMS KV、FP8 索引、DFlash2-Agent 七草稿，无 MTP，关思考，温度 0，1,048,576 token 上限。
+
+同一 Wave 8 + #5 进程内只切换索引打分。每档四个固定日志提示，按 AB、BA、BA、AB 交替原版与融合版。逐请求独立缓存盐，零命中，PLE 全驻留。TTFT 从发送到首个非空正文，预填速度为输入 token 数除以 TTFT。表中为各版本中位数，变化按两列速度中位数之比计算。
+
+| 输入 | 原版 tok/s | Wave 9 tok/s | 变化 | 原版 TTFT | Wave 9 TTFT |
+|---|---:|---:|---:|---:|---:|
+| 34K | 7,279 | 7,354 | +1.03% | 4.684 s | 4.636 s |
+| 113K | 6,704 | 6,973 | +4.01% | 16.900 s | 16.252 s |
+
+八对请求全部提速。两张卡分别用独立随机种子扫描 260 个完整片宽度，含填充的 FP32 分数逐位相同。24 份实采输入的 Top-K 入选分数均与独立排序一致。同分项的索引和顺序在原版自比时也会变化。四对 34K 返回文本相同，四对 113K 生成的 Python 文本不同。两版均正确召回全部标记，八段代码均通过生成的测试并从原始日志提取正确标记。
+
+另用不带对照开关的 Wave 9 镜像复测，34K 和 113K 分别为 7,345 和 6,962 tok/s。长短混合请求、前缀缓存复用、工具调用与严格 JSON Schema 测试通过。999,897 token 冷请求为 5,216 tok/s，TTFT 191.68 秒。此前[同日对照](../README.zh-CN.md)用相同输入和配置运行 Wave 8 + #5，得到 3,982 tok/s 和 251.10 秒。两版各跑一次，观测差异为 +31.0%。两版均正确找回三个标记，也均因 Markdown 围栏未通过该题的裸 JSON 校验。未观察到解码提速。
