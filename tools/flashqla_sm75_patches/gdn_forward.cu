@@ -347,19 +347,48 @@ __global__ void gdn_forward_kernel_d128_fp16_fast(
                   (static_cast<int64_t>(input_batch == 1 ? seq_start : b * tokens) * v_heads + hv) * D +
                   col_base;
 
+  // TP2 Qwen4 on SM75: keep the next token in registers while updating
+  // the current state. Lanes reading the same scalar use the warp broadcast
+  // of the global load. Neither dot-product nor reduction order changes.
+  constexpr bool prefetch = COLS == 2 && WARPS_PER_BLOCK == 2;
+  uint4 q_next{}, k_next{};
+  float gate_next = 0.0F, beta_next = 0.0F;
+  half v_next[COLS];
+  auto stage = [&](int offset) {
+    q_next = *reinterpret_cast<const uint4*>(q_ptr + offset * q_stride_t);
+    k_next = *reinterpret_cast<const uint4*>(k_ptr + offset * k_stride_t);
+    gate_next = gate_ptr[offset * gate_stride_t];
+    beta_next = beta_ptr[offset * beta_stride_t];
+#pragma unroll
+    for (int c = 0; c < COLS; ++c) {
+      v_next[c] = v_ptr[offset * v_stride_t + c];
+    }
+  };
+  if (prefetch && seq_tokens > 0) stage(0);
+
   for (int t = 0; t < seq_tokens; ++t) {
     float gate_value = 0.0F;
     float beta_value = 0.0F;
-    if (threadIdx.x == 0) {
-      gate_value = __expf(*gate_ptr);
-      beta_value = *beta_ptr;
+    float v_vals[COLS];
+    uint4 q_raw, k_raw;
+    if constexpr (prefetch) {
+      q_raw = q_next;
+      k_raw = k_next;
+      gate_value = __expf(gate_next);
+      beta_value = beta_next;
+#pragma unroll
+      for (int c = 0; c < COLS; ++c) v_vals[c] = __half2float(v_next[c]);
+      if (t + 1 < seq_tokens) stage(1);
+    } else {
+      if (threadIdx.x == 0) {
+        gate_value = __expf(*gate_ptr);
+        beta_value = *beta_ptr;
+      }
+      gate_value = __shfl_sync(0xffffffffU, gate_value, 0);
+      beta_value = __shfl_sync(0xffffffffU, beta_value, 0);
+      q_raw = *reinterpret_cast<const uint4*>(q_ptr);
+      k_raw = *reinterpret_cast<const uint4*>(k_ptr);
     }
-    gate_value = __shfl_sync(0xffffffffU, gate_value, 0);
-    beta_value = __shfl_sync(0xffffffffU, beta_value, 0);
-
-    // Vectorized 128-bit loads for 8 contiguous halves of q and k
-    const uint4 q_raw = *reinterpret_cast<const uint4*>(q_ptr);
-    const uint4 k_raw = *reinterpret_cast<const uint4*>(k_ptr);
     const half2* q_h2 = reinterpret_cast<const half2*>(&q_raw);
     const half2* k_h2 = reinterpret_cast<const half2*>(&k_raw);
 
@@ -389,9 +418,7 @@ __global__ void gdn_forward_kernel_d128_fp16_fast(
       kv_partial[c] = acc;
     }
 
-    // Load COLS values of v on lane 0
-    float v_vals[COLS];
-    if (lane == 0) {
+    if (!prefetch && lane == 0) {
       if constexpr (COLS == 4) {
         const uint2 v_raw = *reinterpret_cast<const uint2*>(v_ptr);
         const half2* vh2 = reinterpret_cast<const half2*>(&v_raw);
@@ -526,14 +553,26 @@ void launch_gdn_forward(const scalar_t* q,
         ((q_tensor.stride(1) & 7) == 0) && ((q_tensor.stride(2) & 7) == 0) &&
         ((k_tensor.stride(1) & 7) == 0) && ((k_tensor.stride(2) & 7) == 0);
     if (aligned_16b) {
-      constexpr int fast_cols = 1;
-      constexpr int fast_warps = 4;
-      const int fast_groups = D / fast_cols;
-      const int fast_z = (fast_groups + fast_warps * 2 - 1) / (fast_warps * 2);
-      const dim3 fast_block(32, fast_warps);
-      const dim3 fast_grid(v_heads, batch, fast_z);
-      gdn_forward_kernel_d128_fp16_fast<fast_cols, fast_warps>
-          <<<fast_grid, fast_block, 0, stream>>>(
+#ifdef SM75_GDN_PREFETCH
+      int major, minor;
+      const int device = q_tensor.get_device();
+      check_cuda(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device),
+                 "GDN device capability major");
+      check_cuda(cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, device),
+                 "GDN device capability minor");
+      const bool prefetch = major == 7 && minor == 5 &&
+          q_heads == 8 && v_heads == 16 &&
+          q_tensor.is_contiguous() && k_tensor.is_contiguous() &&
+          v_tensor.is_contiguous() && ((reinterpret_cast<uintptr_t>(v) & 3) == 0);
+#else
+      constexpr bool prefetch = false;
+#endif
+      // Two subgroups per warp. Both layouts cover eight columns per CTA.
+      const dim3 fast_block(32, prefetch ? 2 : 4);
+      const dim3 fast_grid(v_heads, batch, D / 8);
+      const auto kernel = prefetch ? gdn_forward_kernel_d128_fp16_fast<2, 2>
+                                   : gdn_forward_kernel_d128_fp16_fast<1, 4>;
+      kernel<<<fast_grid, fast_block, 0, stream>>>(
               reinterpret_cast<const half*>(q),
               reinterpret_cast<const half*>(k),
               reinterpret_cast<const half*>(v),
