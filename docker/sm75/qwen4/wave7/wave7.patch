@@ -1,0 +1,32 @@
+--- a/vllm/models/qwen4_exp/nvidia/ngram_embedding.py
++++ b/vllm/models/qwen4_exp/nvidia/ngram_embedding.py
+@@ -377,6 +377,29 @@
+                     _sm75_ple_ext is not None
+                     and os.getenv("SM75_PLE_AUX_STREAM", "0") == "1"
+                 ):
++                    if os.getenv("SM75_PLE_READAHEAD", "0") == "1":
++                        # The ID copy has completed. Queue the scattered NF4
++                        # reads together before the CPU gather faults on them.
++                        # NumPy maps this file from 0 (the header is sub-page).
++                        mapping = self._nf4_mmap._mmap
++                        rows = self._nf4_table.shape[0]
++                        try:
++                            for row in ids.tolist():
++                                if not 0 <= row < rows:  # gather zero-fills these
++                                    continue
++                                offset = (
++                                    _PLE_NF4G32_HEADER_SIZE + row * _PLE_NF4G32_ROW_BYTES
++                                )
++                                start = offset - offset % mmap.PAGESIZE
++                                # Include the next page when a row straddles it.
++                                mapping.madvise(
++                                    mmap.MADV_WILLNEED,
++                                    start,
++                                    offset - start + _PLE_NF4G32_ROW_BYTES,
++                                )
++                        except OSError:
++                            # Hints are optional. The original gather is authoritative.
++                            pass
+                     _sm75_ple_ext.sm75_ple_cpu_gather_u8(self._nf4_table, ids, out)
+                 else:
+                     torch.index_select(self._nf4_table, 0, ids, out=out)

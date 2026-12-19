@@ -117,3 +117,38 @@ sudo CACHE_DIR=/mnt/docker/qwen4-kv-cache bash tools/qwen4-sm75/prune_kv_cache.s
 echo "0 * * * * root CACHE_DIR=/mnt/docker/qwen4-kv-cache /你的仓库路径/tools/qwen4-sm75/prune_kv_cache.sh >> /var/log/qwen4-kv-cache-prune.log 2>&1" \
   | sudo tee /etc/cron.d/qwen4-kv-cache-prune
 ```
+
+## 可选的 SM75 Qwen4 Wave 7 镜像
+
+先构建本分支的 Wave 4 镜像，再用独立 Dockerfile 依次应用 Wave 5 RC3 依赖和 Wave 7 NF4 预读补丁，并从源码编译 CUDA 扩展。无需 Wave 6，也无需叠加单独回移到 Wave 4 的预读补丁。原有构建入口和路由配置保持不变。
+
+```bash
+VLLM_DOCKER_IMAGE=vllm-local:wave4 bash build.sh
+docker build --network=none --build-arg BASE_IMAGE=vllm-local:wave4 \
+  -t vllm-local:wave7 docker/sm75/qwen4/wave7
+```
+
+单项测试需要将 `TEST_GPU` 设为空闲的 2080 Ti 编号，`PLE_NF4_PATH` 设为模型 NF4-g32 表的绝对路径。第一项覆盖 GDN 回滚、路由、超连接和共享专家门控。第二项用实际表文件验证开启和关闭预读时取行结果一致，包含跨页行。首次访问也可能命中系统页缓存。
+
+```bash
+docker run --rm --network none --gpus "device=$TEST_GPU" \
+  -v "$PWD/tests/standalone_tests:/tests:ro" --entrypoint python3 \
+  vllm-local:wave7 /tests/test_wave5_sm75_decode.py
+docker run --rm --network none --gpus "device=$TEST_GPU" \
+  -e OMP_NUM_THREADS=1 -v "$PLE_NF4_PATH:/table:ro" \
+  -v "$PWD/tests/standalone_tests:/tests:ro" --entrypoint python3 \
+  vllm-local:wave7 /tests/test_wave7_ple.py /table --seed 750719
+```
+
+启动前，将 `GPU_DEVICES` 设为逗号分隔的双卡编号，`W4A16_MODEL_DIR` 指向准备好的权重，`DFLASH2_MODEL_DIR` 指向已挂载模型根目录下的配套草稿模型。其余模型和缓存设置沿用原有启动说明。启动脚本会替换指定名称的容器。
+
+```bash
+IMAGE=vllm-local:wave7 GPU_DEVICES="$GPU_DEVICES" \
+  W4A16_MODEL_DIR="$W4A16_MODEL_DIR" DFLASH2_MODEL_DIR="$DFLASH2_MODEL_DIR" \
+  PLE_NF4_PATH="$PLE_NF4_PATH" Q4BMS_KV=1 INDEXER_FP8=1 \
+  SM75_GDN_DECODE_FUSE=1 SM75_MOE_ROUTER_FUSE=1 SM75_HC_FUSE=1 \
+  SM75_DFLASH2_OPT=1 SM75_PLE_AUX_STREAM=1 SM75_PLE_READAHEAD=1 \
+  bash tools/qwen4-sm75/start_qwen4_w4a16_disk_kv.sh
+```
+
+前四个 SM75 开关分别在形状匹配时启用 GDN、MoE、超连接和 DFlash2 选择器优化。后两个开关启用 PLE 辅助流和页预读。Wave 7 在行号到达 CPU 后、原生取行前提示系统预读对应页面，沿用最多 512 个 NF4 行号的小批量分支。大批量取行保持原样。单测预读收益时，保持镜像不变，仅将 `SM75_PLE_READAHEAD` 改为 `0`。恢复标准版本时，改回原镜像并取消这六个开关。
