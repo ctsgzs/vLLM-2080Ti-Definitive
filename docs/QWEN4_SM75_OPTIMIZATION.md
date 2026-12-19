@@ -121,3 +121,38 @@ sudo CACHE_DIR=/mnt/docker/qwen4-kv-cache bash tools/qwen4-sm75/prune_kv_cache.s
 echo "0 * * * * root CACHE_DIR=/mnt/docker/qwen4-kv-cache /path/to/vLLM-2080Ti-Definitive/tools/qwen4-sm75/prune_kv_cache.sh >> /var/log/qwen4-kv-cache-prune.log 2>&1" \
   | sudo tee /etc/cron.d/qwen4-kv-cache-prune
 ```
+
+## Optional Wave 7 image for Qwen4 on SM75
+
+Build from this branch's Wave 4 runtime. The extra Dockerfile applies the Wave 5 RC3 prerequisites and the Wave 7 NF4 read hints directly on top. It compiles the CUDA extension from source. Wave 6 and the separate Wave 4 read-ahead backport are not prerequisites. The standard build and route profiles stay unchanged.
+
+```bash
+VLLM_DOCKER_IMAGE=vllm-local:wave4 bash build.sh
+docker build --network=none --build-arg BASE_IMAGE=vllm-local:wave4 \
+  -t vllm-local:wave7 docker/sm75/qwen4/wave7
+```
+
+For the standalone tests set `TEST_GPU` to one free 2080 Ti device index and `PLE_NF4_PATH` to an absolute path to the model's NF4-g32 table. The first test covers GDN rollback, routing, hyper-connections and shared expert gating. The second checks the actual table with hints off and on, including a row spanning two pages. First access may already hit the OS page cache.
+
+```bash
+docker run --rm --network none --gpus "device=$TEST_GPU" \
+  -v "$PWD/tests/standalone_tests:/tests:ro" --entrypoint python3 \
+  vllm-local:wave7 /tests/test_wave5_sm75_decode.py
+docker run --rm --network none --gpus "device=$TEST_GPU" \
+  -e OMP_NUM_THREADS=1 -v "$PLE_NF4_PATH:/table:ro" \
+  -v "$PWD/tests/standalone_tests:/tests:ro" --entrypoint python3 \
+  vllm-local:wave7 /tests/test_wave7_ple.py /table --seed 750719
+```
+
+To launch, set `GPU_DEVICES` to the two comma-separated indices, `W4A16_MODEL_DIR` to the prepared checkpoint and `DFLASH2_MODEL_DIR` to the matching draft model under the mounted model root. Use the same model and cache settings as in the existing launch instructions. The script replaces the container with the selected name.
+
+```bash
+IMAGE=vllm-local:wave7 GPU_DEVICES="$GPU_DEVICES" \
+  W4A16_MODEL_DIR="$W4A16_MODEL_DIR" DFLASH2_MODEL_DIR="$DFLASH2_MODEL_DIR" \
+  PLE_NF4_PATH="$PLE_NF4_PATH" Q4BMS_KV=1 INDEXER_FP8=1 \
+  SM75_GDN_DECODE_FUSE=1 SM75_MOE_ROUTER_FUSE=1 SM75_HC_FUSE=1 \
+  SM75_DFLASH2_OPT=1 SM75_PLE_AUX_STREAM=1 SM75_PLE_READAHEAD=1 \
+  bash tools/qwen4-sm75/start_qwen4_w4a16_disk_kv.sh
+```
+
+The first four SM75 switches enable the GDN, MoE, hyper-connection and DFlash2 selector paths for compatible shapes. The last two enable the PLE auxiliary stream and page hints. Wave 7 requests pages after the row IDs reach the CPU, before the native gather of at most 512 NF4 row IDs. Large gathers stay on the existing path. To isolate the effect of read-ahead, keep the same image and change only `SM75_PLE_READAHEAD` to `0`. To return to the standard build select the original image and unset the six switches.

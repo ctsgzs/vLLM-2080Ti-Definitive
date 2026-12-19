@@ -1,0 +1,555 @@
+--- a/vllm/model_executor/layers/fused_moe/runner/moe_runner.py
++++ b/vllm/model_executor/layers/fused_moe/runner/moe_runner.py
+@@ -4,9 +4,16 @@
+ from contextlib import nullcontext
+ from typing import TYPE_CHECKING, cast
+
++import os
++
+ import torch
+ import torch.nn.functional as F
+
++try:
++    import _qwen4_sm75_decode as _sm75_router_ext
++except ImportError:
++    _sm75_router_ext = None
++
+ from vllm.config import VllmConfig, get_current_vllm_config
+ from vllm.config.parallel import ExpertPlacementStrategy
+ from vllm.distributed import (
+@@ -641,12 +648,40 @@
+         else:
+             assert hidden_states_scale is None
+             # Modular kernels: select experts first, then call routed_experts
+-            topk_weights, topk_ids = self.router.select_experts(
+-                hidden_states=hidden_states,
+-                router_logits=router_logits,
+-                topk_indices_dtype=self._quant_method.topk_indices_dtype,
+-                input_ids=input_ids,
+-            )
++            if router_logits is None and getattr(self, "_sm75_router_fused_active", False):
++                _m = hidden_states.shape[0]
++                _scratch = getattr(self, "_sm75_router_scratch", None)
++                if _scratch is None or _scratch.device != hidden_states.device:
++                    _scratch = torch.empty(
++                        (16, 256), dtype=torch.float32, device=hidden_states.device
++                    )
++                    self._sm75_router_scratch = _scratch
++                topk_weights = torch.empty(
++                    (_m, 8), dtype=torch.float32, device=hidden_states.device
++                )
++                topk_ids = torch.empty(
++                    (_m, 8), dtype=torch.int32, device=hidden_states.device
++                )
++                _sm75_router_ext.sm75_moe_router_topk(
++                    hidden_states,
++                    self.gate.weight,
++                    _scratch,
++                    topk_weights,
++                    topk_ids,
++                    8,
++                    bool(getattr(self.router, "renormalize", True)),
++                )
++                if self._quant_method.topk_indices_dtype is not None and (
++                    topk_ids.dtype != self._quant_method.topk_indices_dtype
++                ):
++                    topk_ids = topk_ids.to(self._quant_method.topk_indices_dtype)
++            else:
++                topk_weights, topk_ids = self.router.select_experts(
++                    hidden_states=hidden_states,
++                    router_logits=router_logits,
++                    topk_indices_dtype=self._quant_method.topk_indices_dtype,
++                    input_ids=input_ids,
++                )
+
+             fused_out = self.routed_experts.forward_modular(
+                 x=hidden_states,
+@@ -951,8 +986,28 @@
+         # If the Runner holds the gate, apply it after the stream sync,
+         # so it can run overlapped with the
+         # NOTE: in future PR, MoE runner will always hold the gate.
++        self._sm75_router_fused_active = False
+         if self.gate is not None:
+-            if self._fse_fuse_gate:
++            _can_sm75_router = (
++                _sm75_router_ext is not None
++                and os.getenv("SM75_MOE_ROUTER_FUSE", "0") == "1"
++                and not self._fse_fuse_gate
++                and not self.routed_experts.quant_method.is_monolithic
++                and not self.moe_config.is_sequence_parallel
++                and hidden_states.dtype == torch.float16
++                and hidden_states.is_contiguous()
++                and 1 <= hidden_states.shape[0] <= 16
++                and hasattr(self.gate, "weight")
++                and self.gate.weight.dtype == torch.float16
++                and tuple(self.gate.weight.shape) == (256, 2048)
++                and getattr(self.router, "top_k", 0) == 8
++                and getattr(self.router, "scoring_func", None) == "softmax"
++                and getattr(self.router, "eplb_state", None) is None
++            )
++            if _can_sm75_router:
++                self._sm75_router_fused_active = True
++                router_logits = None
++            elif self._fse_fuse_gate:
+                 router_logits = dispatch_unquantized_gemm()(
+                     self, hidden_states, self._combined_gate_weight, None
+                 )
+--- a/vllm/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py
++++ b/vllm/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py
+@@ -9,8 +9,15 @@
+ from dataclasses import replace
+ from typing import Literal
+
++import os
++
+ import torch
+ from einops import rearrange
++
++try:
++    import _qwen4_sm75_decode as _sm75_gdn_ext
++except ImportError:
++    _sm75_gdn_ext = None
+ from torch import nn
+ from transformers import Qwen3NextConfig
+
+@@ -1563,6 +1570,95 @@
+             device=hidden_states.device,
+         )
+
++        # Wave 5 SM75 3-in-1 GDN Decode/Verify fused kernel (conv1d + GDN + RMSNormGated).
++        # Strictly bypassed during prefill (num_prefills > 0) to protect flashqla_legacy.
++        if (
++            _sm75_gdn_ext is not None
++            and os.getenv("SM75_GDN_DECODE_FUSE", "0") == "1"
++            and not self.gqa_interleaved_layout
++            and hidden_states.dtype == torch.float16
++            and self.head_k_dim == 128
++            and self.head_v_dim == 128
++            and self.activation == "silu"
++            and self.conv1d.weight.size(2) == 4
++            and self.norm.norm_before_gate
++            and self.norm.activation in ("silu", "sigmoid")
++            and self.A_log.dtype == torch.float32
++            and self.dt_bias.dtype in (torch.float32, torch.float16)
++        ):
++            _fwd_ctx = get_forward_context()
++            _am_raw = _fwd_ctx.attn_metadata
++            _am = _am_raw.get(self.prefix) if isinstance(_am_raw, dict) else None
++            if (
++                isinstance(_am, GDNAttentionMetadata)
++                and _am.num_prefills == 0
++                and _am.num_actual_tokens > 0
++            ):
++                _is_pure_spec = (
++                    _am.spec_sequence_masks is not None
++                    and _am.num_decodes == 0
++                    and _am.num_spec_decodes > 0
++                    and _am.spec_state_indices_tensor is not None
++                    and _am.spec_query_start_loc is not None
++                    and _am.spec_state_indices_tensor.size(-1) <= 16
++                )
++                _is_pure_decode = (
++                    _am.spec_sequence_masks is None
++                    and _am.num_decodes > 0
++                    and _am.non_spec_state_indices_tensor is not None
++                    and _am.non_spec_query_start_loc is not None
++                )
++                if _is_pure_spec or _is_pure_decode:
++                    _nat = _am.num_actual_tokens
++                    _kv = self.kv_cache
++                    _conv_st = (
++                        _kv[0] if is_conv_state_dim_first() else _kv[0].transpose(-1, -2)
++                    )
++                    _ssm_st = _kv[1]
++                    _conv_w = self.conv1d.weight.view(
++                        self.conv1d.weight.size(0), self.conv1d.weight.size(2)
++                    )
++                    _local_hk = self.num_k_heads // self.tp_size
++                    _local_hv = self.num_v_heads // self.tp_size
++                    if _is_pure_spec:
++                        _cu = _am.spec_query_start_loc[: _am.num_spec_decodes + 1]
++                        _sidx = _am.spec_state_indices_tensor
++                        _cidx = _sidx[: _am.num_spec_decodes]
++                        _nacc = _am.num_accepted_tokens
++                        _max_q = int(_sidx.size(-1))
++                    else:
++                        _cu = _am.non_spec_query_start_loc[: _am.num_decodes + 1]
++                        _sidx = _am.non_spec_state_indices_tensor[: _am.num_decodes]
++                        _cidx = _sidx
++                        _nacc = None
++                        _max_q = 1
++                    _sm75_gdn_ext.sm75_gdn_verify(
++                        mixed_qkv[:_nat],
++                        a[:_nat],
++                        b[:_nat],
++                        self.A_log,
++                        self.dt_bias,
++                        _ssm_st,
++                        core_attn_out[:_nat],
++                        _cu,
++                        _sidx,
++                        _nacc,
++                        _local_hk,
++                        _local_hv,
++                        self.head_k_dim**-0.5,
++                        _max_q,
++                        _conv_st,
++                        _conv_w,
++                        self.conv1d.bias,
++                        _cidx,
++                        z[:_nat],
++                        self.norm.weight,
++                        float(self.norm.eps),
++                        self.norm.activation == "sigmoid",
++                    )
++                    output, _ = self.out_proj(core_attn_out.flatten(-2))
++                    return output
++
+         # b/a may stay strided chunk views of ba: the packed decode, prefill
+         # (fused_post_conv_prep) and ROCm fallback kernels consume row strides
+         # directly, and fused_sigmoid_gating_delta_rule_update contiguous()
+--- a/vllm/model_executor/layers/quantization/compressed_tensors/schemes/compressed_tensors_w8a16_fp8.py
++++ b/vllm/model_executor/layers/quantization/compressed_tensors/schemes/compressed_tensors_w8a16_fp8.py
+@@ -138,6 +138,27 @@
+                 ]
+                 self.linear_kernel.config.weight_quant_key = self.weight_quant_key
+
++            # Wave 5 SM75 HC-Up fused FP8-W8A16: keep raw row-major FP8 weight &
++            # per-channel FP32 scale directly with zero Marlin repack / zero extra VRAM.
++            if (
++                getattr(layer, "_sm75_hc_up_raw_fp8", False)
++                and layer.weight.dtype == torch.float8_e4m3fn
++                and hasattr(layer, "weight_scale")
++            ):
++                layer._sm75_w_up_fp8_u8 = (
++                    layer.weight.data.view(torch.uint8).contiguous()
++                )
++                layer._sm75_w_up_scale_f32 = (
++                    layer.weight_scale.data.to(torch.float32).reshape(-1).contiguous()
++                )
++                layer._sm75_hc_up_bypass_marlin = True
++                replace_parameter(
++                    layer,
++                    "weight",
++                    torch.empty(0, device=layer.weight.device, dtype=torch.uint8),
++                )
++                return
++
+             # Canonicalize to (K, N) for the kernel.
+             replace_parameter(layer, "weight", layer.weight.t())
+             # The param keeps its checkpoint dims; layout-aware kernels read this.
+@@ -151,4 +172,10 @@
+         x: torch.Tensor,
+         bias: torch.Tensor | None = None,
+     ) -> torch.Tensor:
++        if getattr(layer, "_sm75_hc_up_bypass_marlin", False):
++            w_fp16 = (
++                layer._sm75_w_up_fp8_u8.view(torch.float8_e4m3fn).to(x.dtype)
++                * layer._sm75_w_up_scale_f32.to(x.dtype).unsqueeze(-1)
++            )
++            return torch.nn.functional.linear(x, w_fp16, bias)
+         return self.linear_kernel.apply_weights(layer, x, bias)
+--- a/vllm/model_executor/models/qwen2_moe.py
++++ b/vllm/model_executor/models/qwen2_moe.py
+@@ -29,8 +29,15 @@
+ from itertools import islice
+ from typing import Any
+
++import os
++
+ import torch
+ import torch.nn.functional as F
++
++try:
++    import _qwen4_sm75_decode as _sm75_sg_ext
++except ImportError:
++    _sm75_sg_ext = None
+ from torch import nn
+ from transformers import Qwen2MoeConfig
+
+@@ -119,7 +126,24 @@
+         out, _ = self.down_proj(out)
+
+         if self.expert_gate is not None:
+-            out = F.sigmoid(self.expert_gate(x)[0]) * out
++            if (
++                _sm75_sg_ext is not None
++                and os.getenv("SM75_MOE_ROUTER_FUSE", "0") == "1"
++                and x.dtype == torch.float16
++                and out.dtype == torch.float16
++                and 1 <= x.shape[0] <= 16
++                and x.stride(-1) == 1
++                and out.stride(-1) == 1
++                and hasattr(self.expert_gate, "weight")
++                and self.expert_gate.weight.dtype == torch.float16
++                and self.expert_gate.weight.shape == (1, x.shape[1])
++                and (x.shape[1] % 8) == 0
++            ):
++                _sm75_sg_ext.sm75_shared_expert_gate_mul(
++                    x, self.expert_gate.weight, out
++                )
++            else:
++                out = F.sigmoid(self.expert_gate(x)[0]) * out
+
+         return out
+
+--- a/vllm/model_executor/models/qwen3_dflash2.py
++++ b/vllm/model_executor/models/qwen3_dflash2.py
+@@ -1,6 +1,8 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+
++import os
++
+ import torch
+ import torch.nn.functional as F
+ from torch import nn
+@@ -664,8 +666,19 @@
+                 top_k=int(draft_config["selector_top_k"]),
+                 params_dtype=vllm_config.model_config.dtype,
+                 prefix=maybe_prefix(prefix, "candidate_selector"),
+-                shard_codebooks=vllm_config.model_config.architecture == "Qwen4ExpForConditionalGeneration"
+-                and vllm_config.parallel_config.tensor_parallel_size == 8,
++                shard_codebooks=(
++                    (
++                        vllm_config.model_config.architecture
++                        == "Qwen4ExpForConditionalGeneration"
++                        and vllm_config.parallel_config.tensor_parallel_size == 8
++                    )
++                    or (
++                        os.getenv("SM75_DFLASH2_OPT", "0") == "1"
++                        and vllm_config.model_config.architecture
++                        == "Qwen4MoeForConditionalGeneration"
++                        and vllm_config.parallel_config.tensor_parallel_size >= 2
++                    )
++                ),
+             )
+
+     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
+--- a/vllm/models/qwen4_exp/nvidia/hyperconnection.py
++++ b/vllm/models/qwen4_exp/nvidia/hyperconnection.py
+@@ -22,9 +22,25 @@
+     )
+ """
+
++import os
++
+ import torch
+ from torch import nn
+
++try:
++    import _qwen4_sm75_decode as _sm75_decode_ext
++except ImportError:
++    _sm75_decode_ext = None
++
++
++def _sm75_hc_fuse_enabled() -> bool:
++    return (
++        _sm75_decode_ext is not None
++        and os.getenv("SM75_HC_FUSE", "0") == "1"
++        and current_platform.is_cuda()
++        and current_platform.get_device_capability() == (7, 5)
++    )
++
+ import vllm.envs as envs
+ from vllm.model_executor.layers.linear import (
+     MergedColumnParallelLinear,
+@@ -145,6 +161,16 @@
+             and self.input_mix_weight_up.weight.dtype in (torch.float16, torch.bfloat16)
+             and hc_up_gate_mix_supported(self.input_mix_weight_up.weight, self.hc_count)
+         )
++        self._use_sm75_hc_fuse = (
++            _sm75_hc_fuse_enabled()
++            and not envs.VLLM_BATCH_INVARIANT
++            and self.hc_count == 4
++            and self.hidden_size == 2048
++            and self.hc_lowrank <= 256
++            and self.hc_lowrank % 32 == 0
++        )
++        if self._use_sm75_hc_fuse:
++            self.input_mix_weight_up._sm75_hc_up_raw_fp8 = True
+
+     def _down_and_inject(
+         self, xn: torch.Tensor
+@@ -183,9 +209,66 @@
+         gate = self.input_mix_weight_up(lowrank)  # [M, D]
+         return hc_gate_mix(xn, gate, self.hc_count)
+
++    def _sm75_can_run_fused(self, hidden_states: torch.Tensor) -> bool:
++        return (
++            self._use_sm75_hc_fuse
++            and hidden_states.dtype == torch.float16
++            and 1 <= hidden_states.shape[0] <= 16
++            and isinstance(self.input_mix_weight_up, ReplicatedLinear)
++            and (
++                getattr(self.input_mix_weight_up, "_sm75_hc_up_bypass_marlin", False)
++                or (
++                    hasattr(self.input_mix_weight_up, "weight")
++                    and self.input_mix_weight_up.weight.dtype == torch.float16
++                )
++            )
++        )
++
++    def _sm75_fused_down_up(
++        self, xn: torch.Tensor
++    ) -> tuple[torch.Tensor, torch.Tensor | None]:
++        m = xn.shape[0]
++        lowrank = xn.new_empty((m, self.hc_lowrank))
++        if self.use_combine:
++            injection = xn.new_empty((m, self.hc_count))
++            w_down = self.input_mix_weight_down_block_inject.weight
++        else:
++            injection = None
++            w_down = self.input_mix_weight_down.weight
++        _sm75_decode_ext.sm75_hc_down_silu(xn, w_down, lowrank, injection)
++        block_input = xn.new_empty((m, self.hidden_size))
++        if getattr(self.input_mix_weight_up, "_sm75_hc_up_bypass_marlin", False):
++            _sm75_decode_ext.sm75_hc_up_gate_mix_fp8(
++                lowrank,
++                xn,
++                self.input_mix_weight_up._sm75_w_up_fp8_u8,
++                self.input_mix_weight_up._sm75_w_up_scale_f32,
++                block_input,
++            )
++        else:
++            _sm75_decode_ext.sm75_hc_up_gate_mix_fp16(
++                lowrank, xn, self.input_mix_weight_up.weight, block_input
++            )
++        return block_input, injection
++
+     def mix(
+         self, hidden_states: torch.Tensor
+     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
++        if self._sm75_can_run_fused(hidden_states):
++            xn = hidden_states.new_empty(hidden_states.shape)
++            _sm75_decode_ext.sm75_hc_combine_norm(
++                hidden_states,
++                None,
++                None,
++                None,
++                self.hc_norm.weight,
++                hidden_states,
++                xn,
++                self.config.rms_norm_eps,
++            )
++            block_input, injection = self._sm75_fused_down_up(xn)
++            return hidden_states, block_input, injection
++
+         xn = grouped_gemma_rmsnorm(
+             hidden_states,
+             self.hc_norm.weight,
+@@ -211,6 +294,22 @@
+         module's input RMSNorm. A missing injection applies the block output
+         to every stream with unit weight.
+         """
++        if self._sm75_can_run_fused(hidden_states):
++            res_out = hidden_states.new_empty(hidden_states.shape)
++            xn = hidden_states.new_empty(hidden_states.shape)
++            _sm75_decode_ext.sm75_hc_combine_norm(
++                hidden_states,
++                prev_block_output,
++                None,
++                prev_injection,
++                self.hc_norm.weight,
++                res_out,
++                xn,
++                self.config.rms_norm_eps,
++            )
++            block_input, injection = self._sm75_fused_down_up(xn)
++            return res_out, block_input, injection
++
+         hidden_states, xn = hc_combine_norm(
+             hidden_states,
+             prev_block_output,
+--- a/vllm/models/qwen4_exp/nvidia/model.py
++++ b/vllm/models/qwen4_exp/nvidia/model.py
+@@ -5,6 +5,8 @@
+ from collections.abc import Iterable
+ from itertools import islice
+
++import os
++
+ import torch
+ from torch import nn
+ from transformers import Qwen4ExpConfig, Qwen4ExpTextConfig
+@@ -1010,9 +1012,15 @@
+         decoder = self.language_model.model
+         if decoder.use_hc_sequence_parallel or get_pp_group().world_size != 1:
+             raise ValueError("DFlash2 capture requires PP1 and replicated HC streams")
+-        next_mix = (
+-            self.model_config.architecture == "Qwen4MoeForConditionalGeneration"
+-        )
++        _feat_src = os.getenv("VLLM_DFLASH2_FEATURE_SOURCE", "").strip().lower()
++        if _feat_src == "attn_mix":
++            next_mix = True
++        elif _feat_src == "mean":
++            next_mix = False
++        else:
++            next_mix = (
++                self.model_config.architecture == "Qwen4MoeForConditionalGeneration"
++            )
+         # RadixArk's Qwen4 draft reads the next layer's attention input mix.
+         # vLLM has already converted the checkpoint ids to those layer indices.
+         expected_layers = (20, 24, 28, 32, 36) if next_mix else (6, 16, 26, 36, 46)
+--- a/vllm/models/qwen4_exp/nvidia/ngram_embedding.py
++++ b/vllm/models/qwen4_exp/nvidia/ngram_embedding.py
+@@ -4,6 +4,11 @@
+
+ import mmap
+ import struct
++
++try:
++    import _qwen4_sm75_decode as _sm75_ple_ext
++except ImportError:
++    _sm75_ple_ext = None
+ import threading
+ import warnings
+ from concurrent.futures import ThreadPoolExecutor
+@@ -368,7 +373,13 @@
+             out = self._nf4_host[:num_tokens].flatten(0, 1)
+             n = ids.numel()
+             if n <= 512:
+-                torch.index_select(self._nf4_table, 0, ids, out=out)
++                if (
++                    _sm75_ple_ext is not None
++                    and os.getenv("SM75_PLE_AUX_STREAM", "0") == "1"
++                ):
++                    _sm75_ple_ext.sm75_ple_cpu_gather_u8(self._nf4_table, ids, out)
++                else:
++                    torch.index_select(self._nf4_table, 0, ids, out=out)
+             else:
+                 workers = min(4, (n + 511) // 512)
+                 chunk = (n + workers - 1) // workers
+@@ -1151,6 +1162,32 @@
+     if not modules:
+         return
+     num_tokens = input_ids.shape[0]
++    _use_aux = (
++        os.getenv("SM75_PLE_AUX_STREAM", "0") == "1"
++        and input_ids.device.type == "cuda"
++        and not torch.cuda.is_current_stream_capturing()
++    )
++    if _use_aux:
++        _main_stream = torch.cuda.current_stream(input_ids.device)
++        for module, embedding in modules:
++            if not hasattr(embedding, "_sm75_aux_stream"):
++                embedding._sm75_aux_stream = torch.cuda.Stream(device=input_ids.device)
++                embedding._sm75_ids_ev = torch.cuda.Event()
++                embedding._sm75_h2d_ev = torch.cuda.Event()
++            ids = module.compute_ngram_ids(input_ids, query_start_loc, ngram_context)
++            embedding._sm75_ids_ev.record(_main_stream)
++            with torch.cuda.stream(embedding._sm75_aux_stream):
++                embedding._sm75_aux_stream.wait_event(embedding._sm75_ids_ev)
++                embedding.copy_ids_to_host(ids)
++        with gpu_sync_allowed():
++            for _, embedding in modules:
++                embedding._sm75_aux_stream.synchronize()
++        for _, embedding in modules:
++            with torch.cuda.stream(embedding._sm75_aux_stream):
++                embedding.stage_rows(num_tokens)
++                embedding._sm75_h2d_ev.record(embedding._sm75_aux_stream)
++            _main_stream.wait_event(embedding._sm75_h2d_ev)
++        return
+     for module, embedding in modules:
+         ids = module.compute_ngram_ids(input_ids, query_start_loc, ngram_context)
+         embedding.copy_ids_to_host(ids)
