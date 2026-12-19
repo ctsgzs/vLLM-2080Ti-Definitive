@@ -5,6 +5,21 @@ Language: English | [简体中文](README.zh-CN.md)
 
 ## 🏆 Dual RTX 2080 Ti (2018 Turing SM75) × Qwen4-35B-A3B Headline Results (`ctsgzs` Fork)
 
+### Wave 9 · Fused QSA index scoring at 250 W per GPU
+
+**Time to first text fell from 251.10 s to 191.68 s on a cold 999,897-token request, saving 59.41 s.** In one run per image on the same day, prefill rose from 3,982 to **5,216 tok/s** (+31.0%). Both responses recovered all three markers. Both failed the raw JSON check because they included Markdown fences.
+
+Switching only the index scoring kernel within one process improved prefill in all eight cold pairs. The table shows medians for four pairs per length.
+
+| Input tokens | Wave 8 + #5 prefill | Wave 9 prefill | Prefill change | Time to first text (baseline → Wave 9) |
+| ---: | ---: | ---: | ---: | ---: |
+| 34,078–34,148 | 7,279 tok/s | **7,354 tok/s** | +1.03% | 4.684 → 4.636 s |
+| 113,216–113,501 | 6,704 tok/s | **6,973 tok/s** | +4.01% | 16.900 → 16.252 s |
+
+Two 22 GiB RTX 2080 Ti GPUs ran vLLM 0.34.0 with NVLink TP2 and Potatoko v33 DPO, W4A16 experts, W8A16 dense layers, fully resident NF4-g32 PLE, Q4-BMS KV, FP8 indexing and seven DFlash2-Agent draft tokens. MTP and thinking were off. The context limit was 1,048,576 tokens, temperature was 0 and all requests had zero cache hits. Prefill divides input tokens by time to the first nonempty text chunk.
+
+A separate run of the [Wave 9 image](https://github.com/ctsgzs/vLLM-2080Ti-Definitive/pull/8) measured **7,345 and 6,962 tok/s** at 34K and 113K. Generated Python differed between versions in the 113K pairs. All eight programs passed their tests and extracted the correct markers from the input. We saw no consistent decode speedup. See the [build and benchmark guide](docs/QWEN4_SM75_OPTIMIZATION.md#optional-wave-9-qsa-prefill-kernel).
+
 ### Wave 8 with QSA prefill optimization · 250 W per GPU
 
 **Cold prefill reached 7,228 tok/s at 34K and 6,678 tok/s at 113K.** On the 113K task, the model retrieved three tags from a log and wrote a Python extractor and a unit test. Median streaming decode was **260.1 tok/s** for this coding task.
