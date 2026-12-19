@@ -1,4 +1,5 @@
 #include <torch/extension.h>
+#include <type_traits>
 #include <c10/cuda/CUDAStream.h>
 #include <cuda_fp16.h>
 #include <stdint.h>
@@ -1235,23 +1236,19 @@ __global__ __launch_bounds__(128, 4) void qsa_q4bms_encode_decode_kernel(
 // Wait: 8 threads/token -> thread g = tid & 7 handles dims [g*32 .. g*32+31] (16 packed bytes = 1 uint4!).
 // Notice g in 0..3 => half_id = 0, g in 4..7 => half_id = 1!
 // Total HBM loads per tile: 128 threads x 1 uint4 (payload) + 1 uint4 (mean, only when m_scale != 0)!
-__device__ __forceinline__ void load_decode_q4bms_tile(
-    const uint8_t* __restrict__ cache_ptr,
-    const int64_t* __restrict__ s_sb_off,   // byte offset of sub-block start (sb_po * stride_tok)
-    const uint8_t* __restrict__ s_sub_t,    // token index within sub-block (0..15)
-    const uint8_t* __restrict__ s_valid,
+__device__ __forceinline__ void decode_q4bms_to_lane(
+    const uint8_t* __restrict__ sb_ptr,
+    int sub_t, bool valid,
     const uint32_t s_lut[16][32],
-    half s_kv[16][264],
-    int tid
+    half* row, int tid
 ) {
-    const int j = tid >> 3;          // token 0..15
     const int g = tid & 7;           // 32-dim chunk 0..7
     const int half_id = g >> 2;      // 0 or 1
     const int bank = tid & 31;       // lane within warp -> zero bank conflicts in s_lut[nib][bank]
     const int d_out = g * 32;
-    uint32_t* dst = reinterpret_cast<uint32_t*>(&s_kv[j][d_out]);
+    uint32_t* dst = reinterpret_cast<uint32_t*>(row + d_out);
 
-    if (s_valid[j] == 0) {
+    if (!valid) {
         uint4 z = make_uint4(0u, 0u, 0u, 0u);
         *reinterpret_cast<uint4*>(dst + 0) = z;
         *reinterpret_cast<uint4*>(dst + 4) = z;
@@ -1259,9 +1256,6 @@ __device__ __forceinline__ void load_decode_q4bms_tile(
         *reinterpret_cast<uint4*>(dst + 12) = z;
         return;
     }
-
-    const uint8_t* sb_ptr = cache_ptr + s_sb_off[j];
-    const int sub_t = s_sub_t[j];
 
     // 1x LDG.128 for 32 4-bit NF4 codes
     uint4 qraw = *reinterpret_cast<const uint4*>(sb_ptr + sub_t * 128 + g * 16);
@@ -1326,6 +1320,45 @@ __device__ __forceinline__ void load_decode_q4bms_tile(
     }
 }
 
+__device__ __forceinline__ void load_decode_q4bms_tile(
+    const uint8_t* __restrict__ cache_ptr,
+    const int64_t* __restrict__ s_sb_off,   // byte offset of sub-block start (sb_po * stride_tok)
+    const uint8_t* __restrict__ s_sub_t,    // token index within sub-block (0..15)
+    const uint8_t* __restrict__ s_valid,
+    const uint32_t s_lut[16][32],
+    half s_kv[16][264],
+    int tid
+) {
+    const int j = tid >> 3;
+    decode_q4bms_to_lane(cache_ptr + s_sb_off[j], s_sub_t[j], s_valid[j] != 0,
+                         s_lut, s_kv[j], tid);
+}
+
+// Materialize one request's visible prefix once per layer and prefill chunk.
+// Keep the exact half2 dequantization and the RHT domain of the sparse path.
+__global__ void qsa_stage_q4bms_rotated_kernel(
+    const uint8_t* __restrict__ cache, const int32_t* __restrict__ table,
+    int64_t block_stride, int64_t token_stride, int page_size,
+    int n_blocks, int seq_len, half* __restrict__ staged,
+    uint8_t* __restrict__ valid
+) {
+    __shared__ __align__(16) uint32_t lut[16][32];
+    const int tid = threadIdx.x;
+    fill_nf4_smem_lut(lut, tid);
+    __syncthreads();
+    const int tok = blockIdx.x * 16 + (tid >> 3);
+    if (tok >= seq_len) return;
+    const int page = tok / page_size;
+    const int off = tok - page * page_size;
+    const int phys = table[page];
+    const bool present = phys >= 0 && phys < n_blocks;
+    if (blockIdx.y == 0 && (tid & 7) == 0) valid[tok] = present;
+    const int64_t offset = present ? phys * block_stride + (off & ~15) * token_stride : 0;
+    decode_q4bms_to_lane(cache + offset + blockIdx.y * Q4BMS_SUB_HALF_BYTES,
+                         off & 15, present, lut,
+                         staged + static_cast<int64_t>(tok) * 512 + blockIdx.y * 256, tid);
+}
+
 // Helper: rotate Q [8, 256] into s_q_rot[8][264] in-place via 4 warps (each warp rotates 4 half-vectors of 128 dims!)
 __device__ __forceinline__ void rotate_q_row_to_smem(
     const half* __restrict__ q_row_ptr,
@@ -1358,6 +1391,7 @@ __device__ __forceinline__ void rotate_q_row_to_smem(
 // ============================================================================
 // Wave 4 Kernel B: Single-pass PTX m16n8k8 QSA Sparse Attention (Q4-BMS Prefill)
 // ============================================================================
+template <bool Staged>
 __global__ __launch_bounds__(128, 4) void qsa_sparse_paged_q4bms_sm75_mma_kernel(
     const half* __restrict__ q_ptr,
     const uint8_t* __restrict__ kv_cache_ptr,
@@ -1381,9 +1415,16 @@ __global__ __launch_bounds__(128, 4) void qsa_sparse_paged_q4bms_sm75_mma_kernel
     int page_size,
     int page_table_width,
     int topk,
-    float attn_scale_log2e
+    float attn_scale_log2e,
+    int staged_req, int seq_len,
+    const half* __restrict__ staged,
+    const uint8_t* __restrict__ stage_valid
 ) {
     const int row = blockIdx.x;
+    const int req_id = token_to_req_ptr[row];
+    // A staged launch covers one request. For a mixed batch, the paged
+    // launch handles only rows outside that request.
+    if (staged_req >= 0 && ((req_id == staged_req) != Staged)) return;
     const int tid = threadIdx.x;
     const int warp_id = tid >> 5;
     const int lane_id = tid & 31;
@@ -1412,12 +1453,9 @@ __global__ __launch_bounds__(128, 4) void qsa_sparse_paged_q4bms_sm75_mma_kernel
     __shared__ float s_m[8];
     __shared__ float s_l[8];
     __shared__ float s_alpha[8];
-    __shared__ int64_t s_k_sboff[16];
-    __shared__ int64_t s_v_sboff[16];
-    __shared__ uint8_t s_sub_t[16];
     __shared__ uint8_t s_valid[16];
 
-    fill_nf4_smem_lut(s_lut, tid);
+    if constexpr (!Staged) fill_nf4_smem_lut(s_lut, tid);
     rotate_q_row_to_smem(q_ptr + static_cast<int64_t>(row) * stride_q_row, stride_q_head,
                          reinterpret_cast<half(*)[264]>(s_kv), warp_id, lane_id);
     if (tid < 8) {
@@ -1441,7 +1479,6 @@ __global__ __launch_bounds__(128, 4) void qsa_sparse_paged_q4bms_sm75_mma_kernel
         acc[c][0] = 0.0f; acc[c][1] = 0.0f; acc[c][2] = 0.0f; acc[c][3] = 0.0f;
     }
 
-    const int req_id = token_to_req_ptr[row];
     const bool req_valid = (req_id >= 0) && (req_id < num_requests);
     const int64_t table_row_base = static_cast<int64_t>(req_valid ? req_id : 0) * stride_table_req;
     const int64_t idx_row_base = static_cast<int64_t>(row) * stride_idx_row;
@@ -1449,36 +1486,52 @@ __global__ __launch_bounds__(128, 4) void qsa_sparse_paged_q4bms_sm75_mma_kernel
     const int h1 = h0 + 1;
 
     for (int t = 0; t < valid_count; t += 16) {
-        if (tid < 16) {
-            int idx_pos = t + tid;
-            uint8_t v = 0, st = 0;
-            int64_t k_off = 0, v_off = 0;
-            if (req_valid && idx_pos < valid_count) {
-                int tok = indices_ptr[idx_row_base + idx_pos];
+        uint4 v_frag[4];
+        const uint8_t* sb_ptr = nullptr;
+        int sub_t = 0;
+        bool present = false;
+        if constexpr (Staged) {
+            // One warp per 512-byte row. Bring V into registers during QK.
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const int slot = i * 4 + warp_id;
+                const int pos = t + slot;
+                const int tok = pos < valid_count ? indices_ptr[idx_row_base + pos] : -1;
+                const bool in_range = static_cast<unsigned>(tok) < static_cast<unsigned>(seq_len);
+                const int64_t row_base = static_cast<int64_t>(in_range ? tok : 0) * 512;
+                const uint4* src = reinterpret_cast<const uint4*>(staged + row_base);
+                const uint4 zero = make_uint4(0, 0, 0, 0);
+                const uint4 k_frag = in_range ? src[lane_id] : zero;
+                v_frag[i] = in_range ? src[32 + lane_id] : zero;
+                if (lane_id == 0) s_valid[slot] = in_range && stage_valid[tok];
+                *reinterpret_cast<uint4*>(&s_kv[slot][lane_id * 8]) = k_frag;
+            }
+        } else {
+            // Each 8-lane group reads one index and page, then keeps the address
+            // for both halves of the sub-block. Publish only the softmax mask.
+            const int slot = tid >> 3;
+            const int pos = t + slot;
+            int64_t base = 0;
+            if (req_valid && pos < valid_count) {
+                const int tok = indices_ptr[idx_row_base + pos];
                 if (tok >= 0) {
-                    int logical_page = tok / page_size;
-                    int page_off = tok - logical_page * page_size;
-                    if (logical_page < page_table_width) {
-                        int phys_page = block_table_ptr[table_row_base + logical_page];
-                        if (phys_page >= 0 && phys_page < num_cache_blocks) {
-                            v = 1;
-                            int sb_po = page_off & ~15;
-                            st = static_cast<uint8_t>(page_off & 15);
-                            k_off = static_cast<int64_t>(phys_page) * stride_kv_block +
-                                    static_cast<int64_t>(sb_po) * stride_kv_token;
-                            v_off = k_off + Q4BMS_SUB_HALF_BYTES;
+                    const int page = tok / page_size;
+                    if (page < page_table_width) {
+                        const int phys = block_table_ptr[table_row_base + page];
+                        if (phys >= 0 && phys < num_cache_blocks) {
+                            const int off = tok - page * page_size;
+                            base = static_cast<int64_t>(phys) * stride_kv_block +
+                                   static_cast<int64_t>(off & ~15) * stride_kv_token;
+                            sub_t = off & 15;
+                            present = true;
                         }
                     }
                 }
             }
-            s_valid[tid] = v;
-            s_sub_t[tid] = st;
-            s_k_sboff[tid] = k_off;
-            s_v_sboff[tid] = v_off;
+            if ((tid & 7) == 0) s_valid[slot] = present;
+            sb_ptr = kv_cache_ptr + base;
+            decode_q4bms_to_lane(sb_ptr, sub_t, present, s_lut, s_kv[slot], tid);
         }
-        __syncthreads();
-
-        load_decode_q4bms_tile(kv_cache_ptr, s_k_sboff, s_sub_t, s_valid, s_lut, s_kv, tid);
         __syncthreads();
 
         {
@@ -1530,7 +1583,15 @@ __global__ __launch_bounds__(128, 4) void qsa_sparse_paged_q4bms_sm75_mma_kernel
             s_p[h][j] = __float2half(p);
         }
 
-        load_decode_q4bms_tile(kv_cache_ptr, s_v_sboff, s_sub_t, s_valid, s_lut, s_kv, tid);
+        if constexpr (Staged) {
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                *reinterpret_cast<uint4*>(&s_kv[i * 4 + warp_id][lane_id * 8]) = v_frag[i];
+            }
+        } else {
+            decode_q4bms_to_lane(sb_ptr + Q4BMS_SUB_HALF_BYTES, sub_t, present,
+                                 s_lut, s_kv[tid >> 3], tid);
+        }
         __syncthreads();
 
         {
@@ -1538,24 +1599,26 @@ __global__ __launch_bounds__(128, 4) void qsa_sparse_paged_q4bms_sm75_mma_kernel
             const float a1_scale = s_alpha[h1];
             const uint32_t p_frag0 = *reinterpret_cast<const uint32_t*>(&s_p[group_id][tid_in_g * 2]);
             const uint32_t p_frag1 = *reinterpret_cast<const uint32_t*>(&s_p[group_id][8 + tid_in_g * 2]);
-            const int k0 = tid_in_g * 2;
-            const int k1 = k0 + 1;
-            const int k2 = 8 + k0;
-            const int k3 = k2 + 1;
-
+            // Fetch the four 8x8 quadrants of V[16,16] transposed.
+            // Lanes 0..7 supply the upper left tile, then upper right,
+            // lower left and lower right. Each destination is an MMA A pair.
+            const int vrow = (lane_id & 7) + ((lane_id & 16) >> 1);
+            const int vcol = d_warp + (lane_id & 8);
             #pragma unroll
             for (int c = 0; c < 4; ++c) {
                 acc[c][0] *= a0_scale; acc[c][1] *= a1_scale;
                 acc[c][2] *= a0_scale; acc[c][3] *= a1_scale;
-                const int d0 = d_warp + c * 16 + group_id;
-                const int d1 = d0 + 8;
-                uint32_t v0_a0 = pack_half2_u32(s_kv[k0][d0], s_kv[k1][d0]);
-                uint32_t v0_a1 = pack_half2_u32(s_kv[k0][d1], s_kv[k1][d1]);
+                uint32_t v0_a0, v0_a1, v1_a0, v1_a1;
+                const uint32_t addr = static_cast<uint32_t>(
+                    __cvta_generic_to_shared(&s_kv[vrow][vcol + c * 16]));
+                asm volatile(
+                    "ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 "
+                    "{%0, %1, %2, %3}, [%4];\n"
+                    : "=r"(v0_a0), "=r"(v0_a1), "=r"(v1_a0), "=r"(v1_a1)
+                    : "r"(addr) : "memory");
                 mma_m16n8k8_f32_f16(acc[c][0], acc[c][1], acc[c][2], acc[c][3],
                                     v0_a0, v0_a1, p_frag0,
                                     acc[c][0], acc[c][1], acc[c][2], acc[c][3]);
-                uint32_t v1_a0 = pack_half2_u32(s_kv[k2][d0], s_kv[k3][d0]);
-                uint32_t v1_a1 = pack_half2_u32(s_kv[k2][d1], s_kv[k3][d1]);
                 mma_m16n8k8_f32_f16(acc[c][0], acc[c][1], acc[c][2], acc[c][3],
                                     v1_a0, v1_a1, p_frag1,
                                     acc[c][0], acc[c][1], acc[c][2], acc[c][3]);
@@ -2509,7 +2572,7 @@ void qsa_q4bms_encode_sm75(
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
-torch::Tensor qsa_sparse_paged_attention_q4bms_sm75(
+torch::Tensor qsa_sparse_paged_attention_q4bms_staged_sm75(
     torch::Tensor q,
     torch::Tensor kv_cache,
     torch::Tensor logical_indices,
@@ -2517,7 +2580,7 @@ torch::Tensor qsa_sparse_paged_attention_q4bms_sm75(
     torch::Tensor token_to_req,
     torch::Tensor output_gate,
     torch::Tensor out,
-    double attn_scale
+    double attn_scale, int req_id, int seq_len
 ) {
     const int num_tokens = static_cast<int>(q.size(0));
     if (num_tokens == 0) return out;
@@ -2532,24 +2595,59 @@ torch::Tensor qsa_sparse_paged_attention_q4bms_sm75(
     const float attn_scale_log2e = static_cast<float>(attn_scale * kLog2E);
 
     cudaStream_t stream = c10::cuda::getCurrentCUDAStream(q.get_device()).stream();
-    qsa_sparse_paged_q4bms_sm75_mma_kernel<<<num_tokens, 128, 0, stream>>>(
-        reinterpret_cast<const half*>(q.data_ptr<at::Half>()),
-        kv_cache.data_ptr<uint8_t>(),
-        logical_indices.data_ptr<int32_t>(),
-        block_table.data_ptr<int32_t>(),
-        token_to_req.data_ptr<int32_t>(),
-        reinterpret_cast<const half*>(output_gate.data_ptr<at::Half>()),
-        reinterpret_cast<half*>(out.data_ptr<at::Half>()),
-        q.stride(0), q.stride(1),
-        kv_cache.stride(0), kv_cache.stride(1),
-        logical_indices.stride(0), block_table.stride(0),
-        output_gate.stride(0), output_gate.stride(1),
-        out.stride(0), out.stride(1),
-        num_cache_blocks, num_requests, page_size, page_table_width, topk,
-        attn_scale_log2e
-    );
-    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    auto launch = [&](auto staged, const half* stage, const uint8_t* valid) {
+        qsa_sparse_paged_q4bms_sm75_mma_kernel<decltype(staged)::value><<<num_tokens, 128, 0, stream>>>(
+            reinterpret_cast<const half*>(q.data_ptr<at::Half>()),
+            kv_cache.data_ptr<uint8_t>(),
+            logical_indices.data_ptr<int32_t>(),
+            block_table.data_ptr<int32_t>(),
+            token_to_req.data_ptr<int32_t>(),
+            reinterpret_cast<const half*>(output_gate.data_ptr<at::Half>()),
+            reinterpret_cast<half*>(out.data_ptr<at::Half>()),
+            q.stride(0), q.stride(1),
+            kv_cache.stride(0), kv_cache.stride(1),
+            logical_indices.stride(0), block_table.stride(0),
+            output_gate.stride(0), output_gate.stride(1),
+            out.stride(0), out.stride(1),
+            num_cache_blocks, num_requests, page_size, page_table_width, topk,
+            attn_scale_log2e, req_id, seq_len, stage, valid
+        );
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+    };
+    if (req_id >= 0 && req_id < num_requests && page_table_width > 0) {
+        TORCH_CHECK(seq_len > 0 && seq_len <= page_size * page_table_width,
+                    "seq_len outside request's page table");
+        auto scratch = torch::empty({seq_len, 512}, q.options());
+        auto mask = torch::empty({seq_len}, kv_cache.options());
+        auto* stage = reinterpret_cast<half*>(scratch.data_ptr<at::Half>());
+        auto* valid = mask.data_ptr<uint8_t>();
+        qsa_stage_q4bms_rotated_kernel<<<dim3((seq_len + 15) / 16, 2), 128, 0, stream>>>(
+            kv_cache.data_ptr<uint8_t>(),
+            block_table.data_ptr<int32_t>() + req_id * block_table.stride(0),
+            kv_cache.stride(0), kv_cache.stride(1), page_size,
+            num_cache_blocks, seq_len, stage, valid);
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+        launch(std::true_type{}, stage, valid);
+    } else {
+        req_id = -1;
+    }
+    launch(std::false_type{}, nullptr, nullptr);
     return out;
+}
+
+torch::Tensor qsa_sparse_paged_attention_q4bms_sm75(
+    torch::Tensor q,
+    torch::Tensor kv_cache,
+    torch::Tensor logical_indices,
+    torch::Tensor block_table,
+    torch::Tensor token_to_req,
+    torch::Tensor output_gate,
+    torch::Tensor out,
+    double attn_scale
+) {
+    return qsa_sparse_paged_attention_q4bms_staged_sm75(
+        q, kv_cache, logical_indices, block_table, token_to_req, output_gate, out,
+        attn_scale, -1, 0);
 }
 
 torch::Tensor qsa_sparse_paged_attention_decode_q4bms_sm75(
@@ -2721,6 +2819,9 @@ void qsa_indexer_gather_fp8_to_fp16_sm75(
 }
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+    m.def("qsa_sparse_paged_attention_q4bms_staged_sm75",
+          &qsa_sparse_paged_attention_q4bms_staged_sm75,
+          "Q4-BMS single-request prefill with rotated FP16 K/V scratch");
     m.def(
         "qsa_sparse_paged_attention_sm75",
         &qsa_sparse_paged_attention_sm75,

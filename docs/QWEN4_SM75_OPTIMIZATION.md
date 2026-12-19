@@ -67,6 +67,24 @@ Verified with [`tools/qwen4-sm75/test_disk_kv_cache.py`](../tools/qwen4-sm75/tes
 
 ---
 
+## SM75 Q4-BMS prefill on two 22 GiB RTX 2080 Ti cards at 280 W
+
+We tested the [Basalt-Turing](https://github.com/hicaonmb/basalt-turing) idea of reusing KV across neighboring queries with Qwen4-35B-A3B v33 DPO, W4A16, NF4 PLE, Q4-BMS KV, FP8 indexer, DFlash2-Agent (7 draft tokens), TP2 over NVLink and SSD KV enabled. The Wave 7 server had a 1,048,576-token limit. These tests did not exercise that limit.
+
+For each of nine rank-0 captures we sampled 32 groups of eight queries. At 96,768 tokens, separate reads divided by the size of the group union ranged from 1.99 to 2.35. Computing the entire union for every query would multiply attention work. The paged kernel keeps the original index and reduction order, shares the page address between K and V, and loads transposed V tiles with `ldmatrix`. An optional path dequantizes the request's visible KV once per layer and chunk, retaining the rotated FP16 values only for that call.
+
+| Visible tokens | Wave 4 baseline (ms) | Updated paged (ms) | Forced staging (ms) |
+| ---: | ---: | ---: | ---: |
+| 8,064 | 10.82 | 9.93 | 5.98 |
+| 28,224 | 10.92 | 10.01 | 7.49 |
+| 96,768 | 10.94 | 9.97 | 10.87 |
+
+Each cell is the median of three layer medians (layers 0, 4 and 9 within the QSA calls). Each measurement used 4,032 rows, two warmups and 12 rotated CUDA event timings including any staging. Both variants matched every FP16 output bit from `4ba4f25cff` rebuilt with the same flags. The older installed binary differed slightly from that rebuild.
+
+After rebuilding, the paged improvement applies to long Q4-BMS prefill. Staging is off by default. To try the measured range, add `Q4BMS_KV=1 INDEXER_FP8=1 Q4BMS_PREFILL_STAGE_TOKENS=28224` to the environment of [the disk KV launcher](../tools/qwen4-sm75/start_qwen4_w4a16_disk_kv.sh). Only 4,032-row spans with more than 4,096 visible tokens up to the selected cap stage KV. Budget 1,025 extra bytes per visible token per GPU (about 27.6 MiB at 28,224, before allocator rounding). Unset the cap or set it to zero to disable staging. The KV format, decode interface and prefix cache stay unchanged.
+
+For a regression check, run `python3 test_qsa_sm75_prefill_reuse.py` from the mounted [standalone test directory](../tests/standalone_tests) inside the rebuilt image with an SM75 GPU. Optionally pass `--reference /path/to/original/_qsa_sm75_sparse.so` built with the same toolchain and flags.
+
 ## 3. Quickstart Reproduction
 
 ### Step 1: Build the Image
