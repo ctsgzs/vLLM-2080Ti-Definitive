@@ -265,3 +265,34 @@ Only the index scoring path changed within one Wave 8 + #5 process. Four fixed l
 All eight pairs improved. Each GPU swept 260 full-step widths with an independent seed. FP32 scores including padding matched bit for bit. The top-k score values matched an independent sort on 24 captured inputs. Tied indices and ordering can vary even between runs of the original path. The four 34K pairs returned identical text. All four 113K pairs generated different Python text. Both paths recovered all markers. All eight snippets passed their generated tests and extracted the correct markers from the input logs.
 
 A separate run of the built Wave 9 image without the A/B switch measured 7,345 and 6,962 tok/s at 34K and 113K. It also passed mixed-length requests, warm prefix reuse, tool calling and a strict JSON schema check. The 999,897-token cold request reached 5,216 tok/s with 191.68 s TTFT. An earlier [same-day run](../README.md) on Wave 8 + #5 used the same input and settings and reached 3,982 tok/s with 251.10 s TTFT. The observed +31.0% is a single run per image. Both recovered all three markers inside a Markdown code fence and failed the raw JSON check on this prompt. No decode gain is claimed.
+
+## Experimental Wave 13 image
+
+Build on Wave 9 and select a free SM75 GPU for the standalone tests. Both switches are independent and off by default.
+
+```bash
+docker build --network=none -f docker/sm75/qwen4/wave13/Dockerfile \
+  --build-arg BASE_IMAGE=vllm-local:wave9 -t vllm-local:wave13 .
+for test in hc_prepack dflash2_depth; do
+  docker run --rm --network none --gpus "device=$TEST_GPU" \
+    -e SM75_HC_FUSE=1 -v "$PWD/tests/standalone_tests:/tests:ro" \
+    --entrypoint python3 vllm-local:wave13 "/tests/test_sm75_${test}.py"
+done
+```
+
+Use the Wave 9 launch procedure with `IMAGE=vllm-local:wave13` and a separate SSD cache directory. In `tools/qwen4-sm75/start_qwen4_w4a16_disk_kv.sh` set `MAX_NUM_SEQS=1`, `DFLASH2_DRAFT_TOKENS=7` and pass the switches below as environment variables. Unset them or switch back to Wave 9 to roll back.
+
+* `SM75_HC_PREFILL_PREPACK=1` with `SM75_HC_FUSE=1` prepares FP16 HC up projections when the weights load. The design follows [Shale's reuse of FP16 projections](https://github.com/2954-ly/shale/tree/4794367988d74a29389d075eda0f5c6aa85a8fe5). Each eligible projection takes 4 MiB per GPU, or 320 MiB for 80 on this model. Allow for the smaller KV budget. The 4,032 and 2,016 row paths reuse the original Wave 8 layout. Decode still reads FP8.
+* `SM75_DFLASH2_DEPTH=1` with `SM75_MOE_ROUTER_FUSE=1` adapts [H-vLLM HybridSpec](https://github.com/HHD-Qixuan/H-vLLM/blob/1738137340acbbde22f33fd0d8250018a37c8781/docker/sm75/qwen4/hvllm/hybrid_spec.py) to Qwen4 FP16 execution on two SM75 cards. Use greedy DFlash2 and standard rejection. On full single-request K7 replays at temperature zero, both ranks use the same depth. The graph keeps eight rows. Unused rows repeat the first row's expert routing to reduce distinct experts read. The rejection sampler masks the unused proposals and keeps the last valid target prediction. Other steps use the full depth. The target vocabulary and draft weights are unchanged.
+
+The depth calculation uses the unscaled DFlash2 Top16 scores, with H's continuation prior of 0.80. The sigmoid parameters and step costs apply only to this experiment. They come from 6,519 instrumented verification steps on 4K Chinese technical and code prompts, including 983 conditional outcomes exposed by full-depth verification. For M=2 through 8 we took the median summed GPU stage times per prompt at fixed depth, then averaged the two medians. The range was 12.28 to 13.55 ms per step. A different drafter, quantization or GPU may change the tradeoff.
+
+### Wave 13 measurements
+
+The isolated host used two 22 GiB RTX 2080 Ti cards with NVLink and a 250 W limit per card. The target was the v33 DPO fine-tune of Qwen4-35B-A3B (W4A16 experts, W8 dense, FP8 head), with TP2, Q4-BMS KV, FP8 indexer, NF4-g32 PLE and DFlash2-Agent K7 in FP16. We used greedy sampling, temperature zero, thinking off, one request at a time, a fresh cache salt per request and 4,096 batched tokens. Set `SM75_HC_SP=1`, `Q4BMS_KV=1` and `INDEXER_FP8=1` to reproduce the corresponding Wave 9 options.
+
+* In a same-process switch test, HC prepacking reduced time to first visible text in five out of five pairs. The median of three 32,790-token code prompts went from 4.476 to 4.418 s. The 34,020 and 115,818-token retrieval prompts went from 4.644 to 4.593 s and 16.679 to 16.546 s. All three tags matched in each retrieval. With prepacking, the host's original `GPU_MEM_UTIL=0.77` allowed only 1,024,128 KV tokens. We used `GPU_MEM_UTIL=0.79` for the isolated 1,048,576-token runs. Check the actual KV budget at startup.
+* In a separate interleaved experiment on 47 local test groups with two windows each, the calibrated depth policy alone increased aggregate decode from 145.50 to 150.53 tok/s (+3.46%, 95% paired group bootstrap interval +1.69% to +5.25%, 5,000 resamples). Each window generated up to 64 tokens. Decode divides the sum of output counts less one per response by the sum of first-to-last token intervals. PLE residency was checked around each window. Repeating the original path matched only 17 of 94 output ID sequences exactly. These timings cannot establish answer quality or bitwise equivalence.
+* On separate launches at 0.79, the diagnostic run with only prepacking active and the final build with both switches gave 143.17 and 147.43 tok/s respectively on the same 94 windows (+2.98%). Restricting to the 39 groups with full PLE residency before and after both windows on both runs gave 145.56 and 149.41 tok/s (+2.64%). Run order and system variation remain confounders.
+* On fixed 512-token throughput tests (4K Chinese technical, 4K code and 32K code, three runs each), the Wave 9 repeat, prepack-only diagnostic and combined build gave 232.11, 245.96 and 242.67 tok/s. The combined build trailed the diagnostic on 32K code (302.44 vs 319.56 tok/s). Prepacking only changes prefill. Do not attribute differences in decode across restarts to prepacking. Evaluate both options separately on the intended workload.
+* The combined build reported capacity for 1,149,267 KV tokens at 0.79. One cold 999,897-token archive request returned all three tags as bare JSON, with 189.49 s to first visible text (5,277 input tok/s, versus 190.76 s on Wave 9). One run per build is insufficient to establish a speedup. Tool selection and a simulated tool-result turn, strict JSON Schema, prefix reuse and switching from temperature 0.7 back to greedy passed. All 12 free-length answers stopped naturally. The Python and log extraction tests passed. One story missed the required final phrase and the unconstrained JSON task included a Markdown fence. This build remains experimental.

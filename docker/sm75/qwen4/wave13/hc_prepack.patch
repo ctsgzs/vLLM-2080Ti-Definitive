@@ -1,0 +1,73 @@
+--- a/vllm/models/qwen4_exp/nvidia/hyperconnection.py
++++ b/vllm/models/qwen4_exp/nvidia/hyperconnection.py
+@@ -72,4 +72,26 @@
+
+
++def _sm75_hc_prepack_enabled(up: nn.Module, lowrank: int) -> bool:
++    return (
++        os.getenv("SM75_HC_PREFILL_PREPACK") == "1"
++        and _sm75_hc_prefill is not None
++        and lowrank == 256
++        and type(up) is ReplicatedLinear
++        and not torch.backends.cuda.matmul.allow_fp16_accumulation
++    )
++
++
++def _sm75_pack_hc_up(raw: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
++    # Match Wave 7 FP16 unpack, then group the four gates of each
++    # 16-feature tile. Decode keeps the original row-major FP8.
++    w = raw.view(torch.float8_e4m3fn).half() * scale.half()[:, None]
++    return (
++        w.view(4, 128, 4, 2, 2, 256)
++        .permute(1, 0, 3, 2, 4, 5)
++        .contiguous()
++        .view(8192, 256)
++    )
++
++
+ # ---------------------------------------------------------------------------
+ # Gated-residual variant
+@@ -177,4 +199,6 @@
+         if self._use_sm75_hc_fuse:
+             self.input_mix_weight_up._sm75_hc_up_raw_fp8 = True
++            if _sm75_hc_prepack_enabled(self.input_mix_weight_up, self.hc_lowrank):
++                self.input_mix_weight_up._sm75_hc_prepack = _sm75_pack_hc_up
+
+     def _down_and_inject(
+@@ -239,13 +263,7 @@
+                 and lowrank.data_ptr() % 16 == xn.data_ptr() % 16 == 0
+             ):
+-                # Match Wave 7 FP16 unpack, then group the four gates of each
+-                # 16-feature tile. Decode keeps the original row-major FP8.
+-                w = raw.view(torch.float8_e4m3fn).half() * scale.half()[:, None]
+-                packed = (
+-                    w.view(4, 128, 4, 2, 2, 256)
+-                    .permute(1, 0, 3, 2, 4, 5)
+-                    .contiguous()
+-                    .view(8192, 256)
+-                )
++                packed = getattr(up, "_sm75_hc_prefill_packed", None)
++                if packed is None:
++                    packed = _sm75_pack_hc_up(raw, scale)
+                 return _sm75_hc_prefill.up_gate_mix(lowrank, xn, packed)
+         gate = self.input_mix_weight_up(lowrank)  # [M, D]
+--- a/vllm/model_executor/layers/quantization/compressed_tensors/schemes/compressed_tensors_w8a16_fp8.py
++++ b/vllm/model_executor/layers/quantization/compressed_tensors/schemes/compressed_tensors_w8a16_fp8.py
+@@ -152,4 +152,17 @@
+                     layer.weight_scale.data.to(torch.float32).reshape(-1).contiguous()
+                 )
++                # Rebuild on every weight load, before KV memory profiling.
++                layer._sm75_hc_prefill_packed = None
++                pack = getattr(layer, "_sm75_hc_prepack", None)
++                if pack is not None:
++                    raw = layer._sm75_w_up_fp8_u8
++                    scale = layer._sm75_w_up_scale_f32
++                    if (
++                        raw.is_cuda
++                        and raw.device == scale.device
++                        and raw.shape == (8192, 256)
++                        and scale.shape == (8192,)
++                    ):
++                        layer._sm75_hc_prefill_packed = pack(raw, scale)
+                 layer._sm75_hc_up_bypass_marlin = True
+                 replace_parameter(

@@ -76,7 +76,7 @@ fi
 # Optional Wave 5 RC3 + Wave 7 image. Forward only explicitly selected switches.
 # PLE read-ahead uses the NF4 table and the SM75_PLE_AUX_STREAM gather path.
 for flag in SM75_GDN_DECODE_FUSE SM75_MOE_ROUTER_FUSE SM75_HC_FUSE \
-            SM75_DFLASH2_OPT SM75_PLE_AUX_STREAM SM75_PLE_READAHEAD; do
+            SM75_HC_PREFILL_PREPACK SM75_DFLASH2_DEPTH SM75_DFLASH2_OPT SM75_PLE_AUX_STREAM SM75_PLE_READAHEAD; do
   if [[ -n "${!flag:-}" ]]; then
     EXTRA_DOCKER_ARGS+=(-e "$flag=${!flag}")
   fi
