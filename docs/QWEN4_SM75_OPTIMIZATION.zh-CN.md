@@ -261,3 +261,37 @@ docker run --rm --network none --gpus "device=$TEST_GPU" \
 八对请求全部提速。两张卡分别用独立随机种子扫描 260 个完整片宽度，含填充的 FP32 分数逐位相同。24 份实采输入的 Top-K 入选分数均与独立排序一致。同分项的索引和顺序在原版自比时也会变化。四对 34K 返回文本相同，四对 113K 生成的 Python 文本不同。两版均正确召回全部标记，八段代码均通过生成的测试并从原始日志提取正确标记。
 
 另用不带对照开关的 Wave 9 镜像复测，34K 和 113K 分别为 7,345 和 6,962 tok/s。长短混合请求、前缀缓存复用、工具调用与严格 JSON Schema 测试通过。999,897 token 冷请求为 5,216 tok/s，TTFT 191.68 秒。此前[同日对照](../README.zh-CN.md)用相同输入和配置运行 Wave 8 + #5，得到 3,982 tok/s 和 251.10 秒。两版各跑一次，观测差异为 +31.0%。两版均正确找回三个标记，也均因 Markdown 围栏未通过该题的裸 JSON 校验。未观察到解码提速。
+
+## 可选的 NF4 PLE 宿主机内存管理
+
+使用 Qwen4 Docker 启动脚本、宿主机 IPC 和绝对路径 `PLE_NF4_PATH` 时，可在 Linux 宿主机运行[观察器](../tools/qwen4-sm75/ple_memory.py)。它需要访问 Docker、宿主进程映射和文件描述符，并能写入 `/run` 和引擎的共享文件。每个容器名只运行一个观察器。启动脚本不会自动安装此服务。
+
+启动脚本设置 `PLE_NF4_WARMUP=1` 时，观察器在 API 就绪后通知 Linux 回收无人使用的主模型和草稿模型权重页，再尝试锁定 NF4 表。请为按页向上取整的整张表和其他服务的工作集预留内存，启用前先在负载下核实余量。可用内存扣除内核高水位后不足时，观察器会推迟锁页。启动脚本设为 `PLE_NF4_WARMUP=0` 时只保留共享文件清理。
+
+下面是 systemd 宿主机的示例。请使用实际部署的容器名和表文件路径，并用 `QWEN4_PLE_CHECK_SECONDS` 指定复查驻留页的间隔。实测 Wave 9 主机采用 5 秒。该间隔不影响推理时限或文件清理。
+
+```bash
+table_bytes=$(stat -Lc %s "$PLE_NF4_PATH")
+page=$(getconf PAGESIZE)
+limit=$(( (table_bytes + page - 1) / page * page ))
+sudo systemd-run --unit="ple-$CONTAINER_NAME" --collect \
+  --property=LimitMEMLOCK="$limit" \
+  --setenv=QWEN4_PLE_CHECK_SECONDS="${QWEN4_PLE_CHECK_SECONDS:?set the check interval}" \
+  /usr/bin/python3 -u "$PWD/tools/qwen4-sm75/ple_memory.py" "$CONTAINER_NAME"
+sudo journalctl -u "ple-$CONTAINER_NAME"
+```
+
+在观察器的 `/proc/<pid>/smaps` 里检查表映射的 `Rss` 是否达到按页取整后的大小。执行 `sudo systemctl stop "ple-$CONTAINER_NAME"` 停止临时单元即可释放它持有的锁。
+
+观察器只记录在创建中转文件或启动就绪时从引擎映射中看到的卸载文件和 Python IPC 文件。容器退出后，只有设备号和 inode 仍匹配、且全机没有进程打开或映射该文件时才删除。占用中的记录暂存于 `/run`，下次容器启动、退出或观察器重启时重试。观察器重启不会清理当前在服实例的文件。未观察到的文件和 NVMe KV 缓存都不在清理范围内。无需全局清缓存。
+
+在 Linux 上运行 `python3 tests/standalone_tests/test_ple_memory.py` 检查锁页和清理行为。
+
+### 可选的 Wave 9 宿主机预热镜像
+
+```bash
+docker build -t vllm-local:wave9-host \
+  --build-arg BASE_IMAGE=vllm-local:wave9 docker/sm75/qwen4/host-memory
+```
+
+运行上述观察器，在原 NF4 启动命令前设置 `IMAGE=vllm-local:wave9-host PLE_NF4_WARMUP=host`。启用后，Worker 会跳过启动时的整表读取。流式加载 safetensors 时，每个进程读完下一片后才通知 Linux 回收上一片，跳过 FP8 PLE 文件。该 glibc 镜像还会在每个进程完成启动垃圾回收后归还一次闲置堆页。API 就绪时 PLE 可能尚未完全驻留，测冷预填前请核实锁页。若没有运行观察器，该模式会跳过提前读取，按需调入表页。恢复原镜像和 `PLE_NF4_WARMUP=1` 即可撤销加载改动。

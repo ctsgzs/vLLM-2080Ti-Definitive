@@ -1,0 +1,51 @@
+--- a/vllm/model_executor/model_loader/weight_utils.py
++++ b/vllm/model_executor/model_loader/weight_utils.py
+@@ -1214,4 +1214,6 @@
+         sorted_files = _shuffle_files(sorted_files)
+
++    host_ple = os.environ.get("VLLM_QWEN4_PLE_NF4_WARMUP") == "host"
++    previous_shard = None
+     leftover_state_dict: dict[str, torch.Tensor] = {}
+     for st_file in tqdm(
+@@ -1264,4 +1266,14 @@
+                     param = f.get_tensor(name)
+                     yield name, param
++            if host_ple:
++                # The last yielded tensor may still hold its mapping. Advise
++                # one shard behind, leaving active mappings to the kernel.
++                if previous_shard is not None:
++                    with suppress(OSError), open(previous_shard, "rb") as shard:
++                        os.posix_fadvise(shard.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
++                previous_shard = (
++                    None if os.path.basename(st_file).startswith("model-fp8-ple-")
++                    else st_file
++                )
+
+
+--- a/vllm/models/qwen4_exp/nvidia/ngram_embedding.py
++++ b/vllm/models/qwen4_exp/nvidia/ngram_embedding.py
+@@ -270,5 +270,6 @@
+             os.path.getsize(path) / (1024**3),
+         )
+-        if os.environ.get("VLLM_QWEN4_PLE_NF4_WARMUP", "1") != "0":
++        # In host mode the watcher loads and locks the table after API startup.
++        if os.environ.get("VLLM_QWEN4_PLE_NF4_WARMUP", "1") not in ("0", "host"):
+             # Only rank 0 warms the shared OS page cache in background to avoid duplicate I/O.
+             try:
+--- a/vllm/utils/gc_utils.py
++++ b/vllm/utils/gc_utils.py
+@@ -4,4 +4,5 @@
+ import gc
+ import json
++import os
+ import time
+ from collections import Counter
+@@ -132,5 +133,8 @@
+     # Freeze all GC tracked objects
+     gc.freeze()
++    if os.environ.get("VLLM_QWEN4_PLE_NF4_WARMUP") == "host":
++        # Return unused startup heap pages once, outside the inference loop.
++        ctypes.CDLL(None).malloc_trim(0)
+
+
+ _T = TypeVar("_T")
