@@ -292,3 +292,91 @@ done
 * 按 0.79 分别启动只启用预打包的诊断实例和双开最终镜像，同样的 94 个窗口分别为 143.17 和 147.43 tok/s（+2.98%）。仅保留两次运行中两个窗口前后 PLE 均完整驻留的 39 个题组，分别为 145.56 和 149.41 tok/s（+2.64%）。运行先后和系统波动仍会影响结果。
 * 固定 512 输出测速（4K 中文技术、4K 代码和 32K 代码各跑三次），Wave 9 复测、只开预打包的诊断实例和双开最终镜像分别为 232.11、245.96 和 242.67 tok/s。双开在 32K 代码题上落后于诊断实例（302.44 对 319.56 tok/s）。预打包只改变预填，不能把跨进程解码差异归因于预打包。建议用实际负载分别评估两个开关。
 * 双开镜像在 0.79 下报告的 KV 容量为 1,149,267 token。冷输入 999,897 token 的档案题正确返回全部三条标记，且为裸 JSON。首块正文等待 189.49 秒（输入 5,277 tok/s，Wave 9 为 190.76 秒），各跑一次不足以证明提速。自动选择工具及模拟结果回传、严格 JSON Schema、前缀复用、温度从 0.7 切回贪心均通过。12 道不限输出长度的题均自然结束，Python 与日志提取测试通过。一篇故事的末句漏了指定词，未约束格式的 JSON 题带 Markdown 围栏。本镜像保留为实验选项。
+
+## Wave 14 实验性解码内核
+
+以上面的 Wave 13 镜像为基础，使用独立启动脚本
+`tools/qwen4-sm75/start_qwen4_w4a16_disk_kv.sh` 和下文的 v33 参数。
+新增开关默认全部关闭。有效前缀掩码、草稿词表与 Tensor Core 布局参考了
+[H-vLLM opt5](https://github.com/HHD-Qixuan/H-vLLM/tree/1738137340acbbde22f33fd0d8250018a37c8781/docker/sm75/qwen4)。
+主模型保留 v33 的 W4A16 和按通道缩放的 FP8 权重。
+
+```bash
+docker build --network=none -f docker/sm75/qwen4/wave14/Dockerfile \
+  --build-arg BASE_IMAGE=vllm-local:wave13 -t vllm-local:wave14 .
+for test in tail draft_w8 marlin dense; do
+  docker run --rm --network none --gpus "device=$TEST_GPU" \
+    -v "$PWD/tests/standalone_tests:/tests:ro" \
+    --entrypoint python3 vllm-local:wave14 "/tests/test_sm75_${test}.py"
+done
+```
+
+* `SM75_DFLASH2_TAIL=1` 在 K7 图回放时把 Wave 13 的 GPU 有效深度传给
+  30 层 GDN 和 10 层 QSA，依赖 `SM75_DFLASH2_DEPTH=1` 和 Wave 13 的路由开关。
+  图仍有八行，有效前缀限制递推、回滚状态写入、FP8 索引以及 Q4-BMS 分片与合并。
+* `SM75_DFLASH2_W8=1` 从本地 v33 的 FP8 输出头生成独立草稿 Top16 头，
+  每卡约占 145 MiB。草稿只提议 ID 0–147179 和 248044–248319，主模型仍用全词表验证。
+  输出头和通道缩放需在同一 safetensors 分片内，不匹配时沿用原草稿路径。
+* `SM75_MARLIN_G32=1` 整理 Top8 路由，直接从 v33 的 Marlin 布局计算两次
+  有符号 INT4、组长 32 的专家投影。单开 `SM75_MARLIN_SORT=1` 只替换路由整理，
+  继续用原版矩阵乘。
+* `SM75_DENSE_FP8=1` 为实测形状启用 FP8 权重专用投影，使用 FP32 累加。
+  主模型全词表输出头保持原路径。专家整理、专家投影和稠密投影只在匹配的 SM75
+  单行或八行图捕获时触发。实测配置只捕获解码图，预填和即时执行沿用原路径。
+
+按 Wave 9 的步骤设置显卡、空闲端口、独立容器名和磁盘缓存，以及 v33 主模型、
+NF4 表和 DFlash2-Agent 的路径。在仓库根目录运行下列命令。
+对照组使用 Wave 13 镜像，取消最后一行的四个内核开关。
+
+```bash
+export IMAGE=vllm-local:wave14 GPU_MEM_UTIL=0.81 MAX_NUM_SEQS=1
+export Q4BMS_KV=1 INDEXER_FP8=1 Q4BMS_PREFILL_STAGE_TOKENS=28224
+export MAX_MODEL_LEN=1048576 DFLASH2_DRAFT_TOKENS=7
+export SM75_GDN_DECODE_FUSE=1 SM75_MOE_ROUTER_FUSE=1 SM75_DFLASH2_OPT=1
+export SM75_PLE_AUX_STREAM=1 SM75_PLE_READAHEAD=1 SM75_HC_FUSE=1 SM75_HC_SP=1
+export SM75_HC_PREFILL_PREPACK=1 SM75_DFLASH2_DEPTH=1
+export SM75_DFLASH2_TAIL=1 SM75_DFLASH2_W8=1 SM75_MARLIN_G32=1 SM75_DENSE_FP8=1
+bash tools/qwen4-sm75/start_qwen4_w4a16_disk_kv.sh
+```
+
+### Wave 14 实测
+
+双 RTX 2080 Ti 22 GiB，NVLink，每卡 250 W。单请求 v33 DPO，TP2，FP16，
+Q4-BMS KV、FP8 索引、CPU NF4-g32 PLE、贪心 DFlash2-Agent K7，温度为零。
+两版用相同的主机锁页服务，调度预算 4,096 token，上下文上限 1,048,576。
+启动脚本不安装主机锁页服务。
+
+同一进程交错测试六种配置。47 组共 94 个保留窗口，每窗口用 64 token 预算测速。
+带诊断开关的 Wave 13 基线为 136.73 tok/s。单独启用尾部跳算、W8 草稿头、
+主模型局部取最大值分别提升 2.19%、2.39%、0.15%，三项合开提升 4.99%。
+这组保留前两项。最终镜像还包含另行测试的专家和稠密内核。
+
+定长测速为三种输入各三次，分别是 4,119 token 中文技术写作、4,119 token 代码、
+32,790 token 代码。每次忽略 EOS 生成 512 token，仅用于测速。综合解码取每次输出
+减去首 token 后的总和，除以首末正文块之间的总时长。预填用输入量除以首字等待，
+再取中位数。两版各预热两次后跑首轮，百万输入后再跑一轮，每次都换缓存盐。
+另有 12 道自然结束题，不设输出上限。
+
+Wave 9 复测和 H-vLLM opt5 沿用前一天同机实测。H 用公开 RadixArk NVFP4 权重、
+FP8 KV、K7，上限 262,144，跨栈差值包括模型、量化与草稿策略差异。
+速度单位为 tok/s。
+
+| 镜像 | 定长综合解码 | 4K 中文解码 | 4K 代码解码 | 32K 代码解码 | 32K 预填 | 12 题总秒数 |
+|---|---:|---:|---:|---:|---:|---:|
+| Wave 9 上轮 | 232.11 | 161.69 | 299.95 | 293.58 | 7498.52 | — |
+| Wave 13 首轮 | 228.66 | 153.71 | 294.61 | 310.57 | 7518.22 | 33.89 |
+| Wave 14 首轮 | 225.82 | 161.13 | 277.2 | 288.06 | 7542.2 | 31.6 |
+| Wave 13 复测 | 242.57 | 165.99 | 304.32 | 327.09 | 7430.03 | 32.865 |
+| Wave 14 复测 | 269.0 | 186.68 | 336.27 | 354.4 | 7434.98 | 29.374 |
+| H-vLLM opt5 上轮 | 369.48 | 297.32 | 416.34 | 424.79 | 5841.64 | 34.819 |
+
+合计每版两轮共 18 次定长请求，Wave 13 到 Wave 14 为 235.41 → 245.53 tok/s (+4.30%)，首轮回退 1.24%。
+独立镜像各重放 94 个窗口，结果为 146.20 → 162.95 tok/s (+11.45%, 95% CI +9.06% … +14.12%)。其中 84 个窗口解码更快。区间按 47 个完整题组重采样 5,000 次，
+无法排除不同进程之间的系统负载变化。每版各跑一次 999,897 token 冷输入，
+Wave 13 为 190.37 s / 5252.46 tok/s，Wave 14 为 189.77 s / 5,268.95 tok/s。
+两版都取回三个标记。综合解码速度仍然是 H-vLLM 领先。
+
+Wave 14 通过了严格 JSON Schema、工具调用及结果回传、前缀复用和从采样切回贪心测试。
+两轮自然结束题中，普通 JSON 回答都加了 Markdown 围栏。生成的 Python 通过了自带测试，
+但拓扑排序采用字典序，在额外检查中未按输入顺序处理并列节点。新投影会改变累加顺序，
+W8 草稿头也会改变提议，不能假定逐 token 等价，不建议仅凭峰值切换实验镜像。

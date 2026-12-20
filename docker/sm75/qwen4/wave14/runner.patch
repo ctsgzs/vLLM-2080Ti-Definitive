@@ -1,0 +1,18 @@
+--- a/vllm/v1/worker/gpu/model_runner.py
++++ b/vllm/v1/worker/gpu/model_runner.py
+@@ -559,6 +559,15 @@
+             from vllm.v1.worker.gpu.spec_decode.sm75_depth import install_depth
+
+             self.sm75_depth = install_depth(self)
++            if self.sm75_depth is not None and os.getenv("SM75_DFLASH2_TAIL") == "1":
++                from vllm.v1.worker.gpu.spec_decode.sm75_tail import install_tail
++
++                install_tail(self, self.sm75_depth.active)
++
++        if os.getenv("SM75_DFLASH2_W8") == "1":
++            from vllm.v1.worker.gpu.spec_decode.sm75_draft_w8 import install_w8
++
++            install_w8(self)
+
+         if self.is_pooling_model and self.is_last_pp_rank:
+             self.pooling_runner = PoolingRunner(self.model, self.vllm_config)

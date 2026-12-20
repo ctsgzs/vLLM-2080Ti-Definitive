@@ -1,0 +1,119 @@
+--- a/vllm/model_executor/layers/fused_moe/experts/marlin_moe.py
++++ b/vllm/model_executor/layers/fused_moe/experts/marlin_moe.py
+@@ -4,4 +4,5 @@
+
+ import math
++import os
+ from collections.abc import Callable
+
+@@ -87,4 +88,5 @@
+     activation_config: ApplyMoEActivationConfig | None = None,
+     mul_topk_weights_in_gemm2: bool = True,
++    sm75_g32: bool = False,
+ ) -> torch.Tensor:
+     assert hidden_states.ndim == 2
+@@ -117,5 +119,9 @@
+     intermediate_cache2 = _resize_cache(intermediate_cache2, (M * num_topk, N))
+
+-    intermediate_cache1 = ops.moe_wna16_marlin_gemm(
++    if sm75_g32:
++        from .sm75_marlin import sm75_gemm as gemm
++    else:
++        gemm = ops.moe_wna16_marlin_gemm
++    intermediate_cache1 = gemm(
+         hidden_states,
+         intermediate_cache1,
+@@ -168,5 +174,5 @@
+         output = intermediate_cache3
+
+-    output = ops.moe_wna16_marlin_gemm(
++    output = gemm(
+         intermediate_cache2,
+         output,
+@@ -311,11 +317,69 @@
+             break
+
+-    sorted_token_ids, expert_ids, num_tokens_post_padded = moe_align_block_size(
+-        topk_ids,
+-        block_size_m,
+-        global_num_experts,
+-        expert_map,
+-        ignore_invalid_experts=True,
+-    )
++    sm75_g32 = os.getenv("SM75_MARLIN_G32") == "1"
++    if (
++        (sm75_g32 or os.getenv("SM75_MARLIN_SORT") == "1")
++        and current_platform.is_cuda()
++        and hidden_states.is_cuda
++        and torch.cuda.is_current_stream_capturing()
++        and hidden_states.get_device() == torch.cuda.current_device()
++        and current_platform.get_device_capability() == (7, 5)
++        and M in (1, 8)
++        and K == 2048
++        and topk == block_size_m == 8
++        and E == global_num_experts == 256
++        and expert_map is None
++        and topk_ids.shape == topk_weights.shape == (M, 8)
++        and topk_ids.dtype == torch.int32
++        and topk_weights.dtype == torch.float32
++        and hidden_states.dtype == w1_scale.dtype == w2_scale.dtype == torch.float16
++        and quant_type == scalar_types.uint4b8
++        and w1.dtype == w2.dtype == torch.int32
++        and w1.shape == (256, 128, 1024)
++        and w2.shape == (256, 16, 4096)
++        and w1_scale.shape == (256, 64, 512)
++        and w2_scale.shape == (256, 8, 2048)
++        and all(
++            t.device == hidden_states.device and t.is_contiguous()
++            for t in (w1, w2, w1_scale, w2_scale, topk_ids, topk_weights)
++        )
++        # uint4 weight/scale loads and packed half2 activation loads.
++        and all(t.data_ptr() % 16 == 0 for t in (w1, w2, w1_scale, w2_scale))
++        and hidden_states.is_contiguous()
++        and hidden_states.data_ptr() % 4 == 0
++        and all(
++            t is None or (
++                t.device == hidden_states.device
++                and t.dtype == torch.float16
++                and t.is_contiguous()
++                and t.data_ptr() % 4 == 0
++            )
++            for t in (intermediate_cache13, intermediate_cache2)
++        )
++        and all(
++            t is None for t in (
++                bias1, bias2, w1_zeros, w2_zeros, global_scale1, global_scale2,
++            )
++        )
++        and activation == MoEActivation.SILU
++        and not apply_router_weight_on_input
++        and mul_topk_weights_in_gemm2
++    ):
++        from vllm.logger import init_logger
++        from .sm75_marlin import sm75_align
++
++        init_logger(__name__).info_once(
++            "SM75 Marlin Top8 capture M=%d, direct W4 G32=%s", M, sm75_g32
++        )
++        sorted_token_ids, expert_ids, num_tokens_post_padded = sm75_align(topk_ids)
++    else:
++        sm75_g32 = False
++        sorted_token_ids, expert_ids, num_tokens_post_padded = moe_align_block_size(
++            topk_ids,
++            block_size_m,
++            global_num_experts,
++            expert_map,
++            ignore_invalid_experts=True,
++        )
+
+     assert activation is not None
+@@ -350,8 +414,9 @@
+         output=None,
+         mul_topk_weights_in_gemm2=mul_topk_weights_in_gemm2,
++        sm75_g32=sm75_g32,
+     ).view(-1, topk, K)
+
+     if output is None:
+         output = torch.empty_like(hidden_states)
+
+     if moe_sum is None:

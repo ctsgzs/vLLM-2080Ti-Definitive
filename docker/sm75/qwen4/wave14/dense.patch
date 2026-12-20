@@ -1,0 +1,31 @@
+--- a/vllm/model_executor/layers/quantization/utils/marlin_utils_fp8.py
++++ b/vllm/model_executor/layers/quantization/utils/marlin_utils_fp8.py
+@@ -2,4 +2,5 @@
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+
++import os
+
+ import torch
+@@ -60,4 +61,22 @@
+     reshaped_x = input.reshape(-1, input.shape[-1])
+     out_shape = input.shape[:-1] + (size_n,)
++
++    # The SM75 profile captures only full decode graphs. Keep prefill/eager,
++    # the LM head, padded projections and other quantization layouts on Marlin.
++    if (
++        os.getenv("SM75_DENSE_FP8") == "1"
++        and bias is None
++        and use_fp32_reduce
++        and reshaped_x.shape[0] in (1, 8)
++        and input.is_cuda
++        and input.is_contiguous()
++        and current_platform.get_device_capability() == (7, 5)
++        and torch.cuda.is_current_stream_capturing()
++    ):
++        from .sm75_dense import sm75_dense
++
++        result = sm75_dense(reshaped_x, weight, weight_scale, size_n, size_k)
++        if result is not None:
++            return result.reshape(out_shape)
+
+     padded_n, padded_k = marlin_repacked_nk(weight, num_bits=8)
