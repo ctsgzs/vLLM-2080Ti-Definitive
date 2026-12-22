@@ -1,0 +1,184 @@
+--- a/qsa_sm75_sparse.cu
++++ b/qsa_sm75_sparse.cu
+@@ -1694,9 +1694,11 @@
+     int page_table_width,
+     int topk,
+     int num_splits,
+-    float attn_scale_log2e
++    float attn_scale_log2e,
++    const int32_t* __restrict__ active
+ ) {
+     const int row = blockIdx.x;
++    if (row >= *active) return;
+     const int split_id = blockIdx.y;
+     const int tid = threadIdx.x;
+
+@@ -1917,11 +1919,18 @@
+     int64_t stride_gate_head,
+     int64_t stride_out_row,
+     int64_t stride_out_head,
+-    int num_splits
++    int num_splits,
++    const int32_t* __restrict__ active
+ ) {
+     const int row = blockIdx.x;
+     const int h = blockIdx.y;
+     const int tid = threadIdx.x;
++    if (row >= *active) {
++        // Split-K left partials untouched. Never read them on inactive rows.
++        half* dst = out_ptr + row * stride_out_row + h * stride_out_head;
++        for (int d = tid; d < 256; d += 64) dst[d] = __float2half(0.0f);
++        return;
++    }
+     const int half_id = tid >> 5;
+     const int lane = tid & 31;
+
+@@ -2075,14 +2084,20 @@
+     int page_size,
+     int page_table_width,
+     int columns,
+-    int decode_query_len
++    int decode_query_len,
++    const int32_t* __restrict__ active,
++    int32_t* __restrict__ topk_visible
+ ) {
+     const int req = blockIdx.y;
+     const int tid = threadIdx.x;
+
++    // Never change the scheduler's lengths in place. Return a private
++    // visible-block vector for persistent_topk in the same graph replay.
++    const int n = *active;
+     __shared__ int s_vis[8];
+     if (tid < 8) {
+-        s_vis[tid] = (tid < decode_query_len) ? visible_ptr[req * decode_query_len + tid] : 0;
++        s_vis[tid] = tid < n ? visible_ptr[tid] : 0;
++        if (blockIdx.x == 0) topk_visible[tid] = s_vis[tid];
+     }
+     __syncthreads();
+
+@@ -2103,7 +2118,7 @@
+     const int q_local = warp_id * 2 + (group_id >> 2);
+     const int q_head = group_id & 3;
+     uint32_t q_frag[16];
+-    if (q_local < decode_query_len) {
++    if (q_local < n) {
+         const half* qp = q_ptr
+             + static_cast<int64_t>(req * decode_query_len + q_local) * stride_q_row
+             + static_cast<int64_t>(q_head) * stride_q_head;
+@@ -2168,25 +2183,29 @@
+         }
+         __syncthreads();
+
+-        float c0 = 0.0f, c1 = 0.0f, c2 = 0.0f, c3 = 0.0f;
+-        #pragma unroll
+-        for (int kk = 0; kk < 16; ++kk) {
+-            const int d_col = kk * 8 + tid_in_g * 2;
+-            uint32_t a0 = *reinterpret_cast<const uint32_t*>(&s_k[group_id][d_col]);
+-            uint32_t a1 = *reinterpret_cast<const uint32_t*>(&s_k[group_id + 8][d_col]);
+-            mma_m16n8k8_f32_f16(c0, c1, c2, c3, a0, a1, q_frag[kk], c0, c1, c2, c3);
+-        }
+-
+-        // Multiply by 256.0f to cancel exact 2^-8 decode_fp8x4_to_half2x2 bias shift
+-        float s0 = (fmaxf(c0, 0.0f) + fmaxf(c1, 0.0f)) * 256.0f;
+-        float s1 = (fmaxf(c2, 0.0f) + fmaxf(c3, 0.0f)) * 256.0f;
+-        s0 += __shfl_xor_sync(0xffffffffu, s0, 1);
+-        s1 += __shfl_xor_sync(0xffffffffu, s1, 1);
+-
+-        if ((tid_in_g & 1) == 0) {
+-            int qr = warp_id * 2 + (tid_in_g >> 1);
+-            s_scores[qr][group_id] = s0;
+-            s_scores[qr][group_id + 8] = s1;
++        // One Tensor Core warp owns two query rows. All four warps
++        // still participate in shared key loads and CTA barriers.
++        if (warp_id * 2 < n) {
++            float c0 = 0.0f, c1 = 0.0f, c2 = 0.0f, c3 = 0.0f;
++            #pragma unroll
++            for (int kk = 0; kk < 16; ++kk) {
++                const int d_col = kk * 8 + tid_in_g * 2;
++                uint32_t a0 = *reinterpret_cast<const uint32_t*>(&s_k[group_id][d_col]);
++                uint32_t a1 = *reinterpret_cast<const uint32_t*>(&s_k[group_id + 8][d_col]);
++                mma_m16n8k8_f32_f16(c0, c1, c2, c3, a0, a1, q_frag[kk], c0, c1, c2, c3);
++            }
++
++            // Multiply by 256.0f to cancel exact 2^-8 decode_fp8x4_to_half2x2 bias shift
++            float s0 = (fmaxf(c0, 0.0f) + fmaxf(c1, 0.0f)) * 256.0f;
++            float s1 = (fmaxf(c2, 0.0f) + fmaxf(c3, 0.0f)) * 256.0f;
++            s0 += __shfl_xor_sync(0xffffffffu, s0, 1);
++            s1 += __shfl_xor_sync(0xffffffffu, s1, 1);
++
++            if ((tid_in_g & 1) == 0) {
++                int qr = warp_id * 2 + (tid_in_g >> 1);
++                s_scores[qr][group_id] = s0;
++                s_scores[qr][group_id + 8] = s1;
++            }
+         }
+         __syncthreads();
+
+@@ -2658,17 +2677,13 @@
+     torch::Tensor token_to_req,
+     torch::Tensor output_gate,
+     torch::Tensor out,
+-    double attn_scale
++    double attn_scale,
++    torch::Tensor active
+ ) {
+     const int num_tokens = static_cast<int>(q.size(0));
+-    if (num_tokens == 0) return out;
+-    if (num_tokens > 32) {
+-        return qsa_sparse_paged_attention_q4bms_sm75(
+-            q, kv_cache, logical_indices, block_table,
+-            token_to_req, output_gate, out, attn_scale
+-        );
+-    }
+-    const int num_splits = (num_tokens <= 8) ? 8 : ((num_tokens <= 16) ? 4 : 2);
++    TORCH_CHECK(num_tokens == 8 && active.is_cuda() &&
++                active.device() == q.device() && active.numel() == 1);
++    constexpr int num_splits = 8;
+     const int num_cache_blocks = static_cast<int>(kv_cache.size(0));
+     const int page_size = static_cast<int>(kv_cache.size(1));
+     const int num_requests = static_cast<int>(block_table.size(0));
+@@ -2697,7 +2712,7 @@
+         kv_cache.stride(0), kv_cache.stride(1),
+         logical_indices.stride(0), block_table.stride(0),
+         num_cache_blocks, num_requests, page_size, page_table_width, topk, num_splits,
+-        attn_scale_log2e
++        attn_scale_log2e, active.data_ptr<int32_t>()
+     );
+     C10_CUDA_KERNEL_LAUNCH_CHECK();
+
+@@ -2710,7 +2725,7 @@
+         reinterpret_cast<half*>(out.data_ptr<at::Half>()),
+         output_gate.stride(0), output_gate.stride(1),
+         out.stride(0), out.stride(1),
+-        num_splits
++        num_splits, active.data_ptr<int32_t>()
+     );
+     C10_CUDA_KERNEL_LAUNCH_CHECK();
+     return out;
+@@ -2748,8 +2763,14 @@
+     torch::Tensor page_table,
+     torch::Tensor visible_blocks,
+     torch::Tensor logits,
+-    int decode_query_len
+-) {
++    int decode_query_len,
++    torch::Tensor active,
++    torch::Tensor topk_visible
++) {
++    TORCH_CHECK(decode_query_len == 8 && q.size(0) == 8 && active.is_cuda() &&
++                active.device() == q.device() && active.numel() == 1 &&
++                topk_visible.device() == q.device() && topk_visible.numel() == 8 &&
++                topk_visible.is_contiguous());
+     const int num_requests = static_cast<int>(q.size(0)) / decode_query_len;
+     if (num_requests == 0) return;
+     const int num_cache_blocks = static_cast<int>(k_cache.size(0));
+@@ -2772,7 +2793,8 @@
+         q.stride(0), q.stride(1),
+         k_cache.stride(0), k_cache.stride(1),
+         page_table.stride(0), logits.stride(0),
+-        num_cache_blocks, page_size, page_table_width, columns, decode_query_len
++        num_cache_blocks, page_size, page_table_width, columns, decode_query_len,
++        active.data_ptr<int32_t>(), topk_visible.data_ptr<int32_t>()
+     );
+     C10_CUDA_KERNEL_LAUNCH_CHECK();
+ }
