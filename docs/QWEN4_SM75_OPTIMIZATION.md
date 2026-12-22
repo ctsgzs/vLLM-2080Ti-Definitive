@@ -404,3 +404,67 @@ topological sort used lexicographic order and failed our extra input-order
 tie check. The new projections change reduction order and the W8 proposal
 head changes candidates. Do not assume token equivalence or enable the
 experimental image just from a peak rate.
+
+## Optional host memory management for NF4 PLE
+
+For the Qwen4 Docker launcher with host IPC and an absolute `PLE_NF4_PATH`, run
+[the watcher](../tools/qwen4-sm75/ple_memory.py) on the Linux host. It needs
+access to Docker, host process maps and file descriptors, and write access to
+`/run` and the engine's shared files. Use one watcher per container name.
+The launcher does not install this service.
+
+With `PLE_NF4_WARMUP=1`, the watcher advises Linux to evict unused main and
+draft checkpoint pages after API startup and tries to lock the NF4 table.
+Budget one page-rounded table in host RAM plus the other services' working
+sets. Check available RAM under load before enabling this. The watcher defers
+locking when available memory minus the kernel high watermarks is too small.
+Setting `PLE_NF4_WARMUP=0` on the launcher leaves only shared file cleanup.
+
+Example for a systemd host, using the container name and table path from your
+deployment. Set `QWEN4_PLE_CHECK_SECONDS` to the desired interval for checking
+resident pages. The tested Wave 9 host used 5 seconds. This interval has no
+effect on inference deadlines or file cleanup.
+
+```bash
+table_bytes=$(stat -Lc %s "$PLE_NF4_PATH")
+page=$(getconf PAGESIZE)
+limit=$(( (table_bytes + page - 1) / page * page ))
+sudo systemd-run --unit="ple-$CONTAINER_NAME" --collect \
+  --property=LimitMEMLOCK="$limit" \
+  --setenv=QWEN4_PLE_CHECK_SECONDS="${QWEN4_PLE_CHECK_SECONDS:?set the check interval}" \
+  /usr/bin/python3 -u "$PWD/tools/qwen4-sm75/ple_memory.py" "$CONTAINER_NAME"
+sudo journalctl -u "ple-$CONTAINER_NAME"
+```
+
+Check the table mapping's `Rss` in the watcher's `/proc/<pid>/smaps` against
+the page-rounded size. Stopping this transient unit with
+`sudo systemctl stop "ple-$CONTAINER_NAME"` releases its lock.
+
+The watcher records only offload and Python IPC files seen in the engine's
+mappings at creation or startup. When the container exits, it unlinks an
+old file only if the device and inode still match and no process has the
+file open or mapped. Busy entries stay in `/run` for the next container
+start, exit or watcher restart. An active generation keeps its files even
+when the watcher restarts. Files never observed by the watcher and the
+NVMe KV cache are outside this cleanup. No global cache flush is needed.
+
+Run `python3 tests/standalone_tests/test_ple_memory.py` on Linux for the
+lock and cleanup checks.
+
+### Optional Wave 9 image with host-managed warmup
+
+```bash
+docker build -t vllm-local:wave9-host \
+  --build-arg BASE_IMAGE=vllm-local:wave9 docker/sm75/qwen4/host-memory
+```
+
+Run the watcher above and keep the existing NF4 launch command with
+`IMAGE=vllm-local:wave9-host PLE_NF4_WARMUP=host`. This opt-in mode skips the
+worker's initial full-table read. During streaming safetensors loading,
+each rank advises Linux to release the previous shard after advancing
+one more shard. It skips FP8 PLE files. The glibc image also trims unused
+heap pages once per process after startup garbage collection. API readiness
+can precede full PLE residency. Verify the lock before measuring cold
+prefill. Without the watcher, this mode skips the early read and leaves
+the table demand-paged. Restore the original image and `PLE_NF4_WARMUP=1`
+to revert the loading changes.
