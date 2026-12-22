@@ -1,11 +1,9 @@
 --- a/vllm/model_executor/layers/fused_moe/experts/marlin_moe.py
 +++ b/vllm/model_executor/layers/fused_moe/experts/marlin_moe.py
-@@ -4,4 +4,5 @@
-
+@@ -5,2 +5,3 @@
  import math
 +import os
  from collections.abc import Callable
-
 @@ -87,4 +88,5 @@
      activation_config: ApplyMoEActivationConfig | None = None,
      mul_topk_weights_in_gemm2: bool = True,

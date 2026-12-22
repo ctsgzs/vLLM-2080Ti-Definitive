@@ -506,3 +506,81 @@ SM75_VLLM_035=1 GPU_DEVICES="${GPU_DEVICES:?}" HOST=127.0.0.1 \
   SM75_PLE_AUX_STREAM=1 SM75_PLE_READAHEAD=1 \
   bash tools/qwen4-sm75/start_qwen4_w4a16_disk_kv.sh
 ```
+
+## Wave 16 experimental decode on v35
+
+Build on the 0.35.0 image above from the repository root. Run the preceding
+launch example with the following environment exported in the same shell.
+Choose a fresh container name and a separate disk KV subdirectory for the
+trial. The launcher defaults are unchanged.
+
+```bash
+docker build --network=none -f docker/sm75/qwen4/wave16/Dockerfile -t vllm-local:qwen4-w16 .
+export IMAGE=vllm-local:qwen4-w16
+export SM75_DFLASH2_DEPTH=1 SM75_DFLASH2_TAIL=1 SM75_DFLASH2_W8=1
+export SM75_MARLIN_G32=1 SM75_DENSE_FP8=1
+```
+
+This ports the Wave 13/14 kernels to vLLM 0.35.0. The server still has four
+slots. Dynamic depth requires the same single request, unpadded K7 graph
+replay, a greedy sampler and no prefill or structured output. Draft scores
+come from the packed batch row, temperature from the request slot. Ineligible
+steps reset the depth to eight rows. Both TP ranks agree on the depth and the
+target verifier rejects skipped rows. W8 uses the existing 147,456-token
+candidate subset only for the 7 × 2,048 FP16 draft projection. Other shapes
+use the original projection. The target keeps its full vocabulary. Greedy
+runs can still diverge numerically.
+
+For an isolated GPU test, run `tests/standalone_tests/test_sm75_multislot.py`
+inside this image on one SM75 GPU. The test covers a lone request in slot 3,
+slot reuse, padding, mixed batches, sampling and structured output.
+
+### Wave 16 measurements
+
+One paired run on two 22 GiB RTX 2080 Ti cards with NVLink, 250 W per card.
+Both arms used vLLM 0.35.0, Potatoko Qwen4 v35 W4A16 with FP8 dense weights,
+FP16 compute, TP2, Q4-BMS KV, FP8 index, the locked NF4-g32 PLE table,
+disk KV and v35 DFlash2 K7. MTP was off. The ordinary v35 image ran first,
+followed by the isolated Wave 16 image with the five switches above. Both
+used a 4,096-token scheduler budget, four slots and a 1,048,576-token limit.
+
+Each arm served the same 31 synthetic requests serially via streaming chat,
+temperature zero, thinking off and a fresh cache salt per request. All reported
+zero cached tokens. Exclude one warmup. Decode throughput is the sum of
+completion tokens minus one per response, divided by the sum of first-to-last
+content times. The first four rows stop naturally. The last three workloads
+force 512 output tokens and ignore EOS only for throughput testing.
+
+| Decode workload | Requests | Base tok/s | Wave 16 tok/s | Change |
+|---|---:|---:|---:|---:|
+| Chinese dialogue, explanations and stories | 12 | 139.73 | 155.92 | +11.58% |
+| Python LRU cache and topological sort | 3 | 401.36 | 424.53 | +5.77% |
+| JSON array | 2 | 541.90 | 588.70 | +8.64% |
+| Literal Chinese copy | 1 | 557.01 | 581.32 | +4.37% |
+| Chinese design review, 4,119 input | 3 | 173.29 | 182.64 | +5.39% |
+| Python review, 4,119 input | 3 | 294.92 | 312.21 | +5.86% |
+| Python review, 32,790 input | 3 | 294.07 | 319.23 | +8.55% |
+| All fixed-length requests | 9 | 238.82 | 254.00 | +6.36% |
+
+Eight of nine fixed-length pairs improved. Natural Chinese acceptance
+(accepted / proposed) was 13.06% → 12.88%, with 1.914 → 1.901 tokens
+per step including the target token. Total decode time divided by reported
+speculative steps fell from 13.63 to 12.11 ms. The win came from cheaper
+steps. Output lengths varied (3,032 → 3,230 Chinese tokens).
+
+For the remaining three requests, cold prefill uses prompt tokens divided by
+time to first content. The 34,020-token median of two was 7,436 → 7,405 tok/s.
+The single 115,818-token run was 7,055 → 7,001 tok/s. All three tags were
+correct in each response. Peak per-card usage sampled every second during
+the 31 requests was 20,746 → 20,826 MiB. Reported GPU KV capacity changed
+from 2,017,293 to 1,979,100 tokens shared across slots. The small sample
+cannot establish a general prefill improvement or a quality guarantee.
+
+Separate Wave 16 checks passed for four simultaneous mixed-length requests,
+image input, tool call and result, strict JSON schema and sampling followed
+by greedy decode. One cold 999,897-token request took 191.762 seconds to
+first content (5,214 tok/s) and returned the three expected markers in valid
+JSON. After resetting the isolated engine's GPU prefix cache, the repeated
+34,020-token prompt hit 32,256 tokens and access events were observed on 13
+disk KV files. This check used the same process. It did not test recovery
+across restarts.

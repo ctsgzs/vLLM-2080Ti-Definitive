@@ -43,12 +43,10 @@
 
 --- a/vllm/v1/worker/gpu/model_runner.py
 +++ b/vllm/v1/worker/gpu/model_runner.py
-@@ -19,4 +19,5 @@
- import functools
+@@ -20,2 +20,3 @@
  import gc
 +import os
  import time
- from collections.abc import Iterable
 @@ -353,4 +354,5 @@
          self.sampler: Sampler | None = None
          self.rejection_sampler: RejectionSampler | None = None

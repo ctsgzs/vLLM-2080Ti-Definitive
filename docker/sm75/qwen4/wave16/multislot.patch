@@ -1,0 +1,91 @@
+--- a/vllm/v1/worker/gpu/spec_decode/sm75_depth.py
++++ b/vllm/v1/worker/gpu/spec_decode/sm75_depth.py
+@@ -2,7 +2,7 @@
+ # Adapted from HHD-Qixuan/H-vLLM 1738137340acbbde22f33fd0d8250018a37c8781,
+ # docker/sm75/qwen4/hvllm/hybrid_spec.py, for vLLM 2080 Ti Definitive Edition
+ # (github.com/weicj), based on upstream vLLM.
+-"""Single-request greedy DFlash2 verification depth for Wave 9 v33."""
++"""Single-request greedy DFlash2 verification depth for vLLM 0.35 on SM75."""
+
+ import os
+
+@@ -75,7 +75,8 @@
+     """One fixed address shared by this runner's captured router and verifier."""
+
+     def __init__(self, runner):
+-        self.scores = runner.speculator.candidate_sampler.scores
++        # The sampler writes scores by batch row, not by request slot.
++        self.scores = runner.speculator.candidate_sampler.scores[:1]
+         self.temperature = runner.sampler.sampling_states.temperature
+         self.active = torch.full((1,), 8, dtype=torch.int32, device=runner.device)
+         self.ready_for = None
+@@ -85,7 +86,10 @@
+         self.ready_for = None
+         if (
+             full
+-            and batch.num_tokens == 8
++            and batch.num_reqs == batch.num_reqs_after_padding == 1
++            and batch.num_tokens == batch.num_tokens_after_padding == 8
++            and not batch.has_prefill
++            and not batch.has_structured_output_reqs
+             and batch.num_draft_tokens == 7
+             and previous == batch.req_ids[0]
+             and self.temperature.np[batch.idx_mapping_np[0]] == 0
+@@ -108,13 +112,12 @@
+     if not (
+         current_platform.is_cuda()
+         and current_platform.get_device_capability() == (7, 5)
+-        # vLLM normalizes the v33 qwen4_moe checkpoint to qwen4_exp.
++        # vLLM normalizes the v35 qwen4_moe checkpoint to qwen4_exp.
+         and runner.model_config.hf_config.model_type == "qwen4_exp"
+         and runner.model_config.dtype == torch.float16
+         and runner.parallel_config.tensor_parallel_size == 2
+         and not runner.use_pp
+         and runner.batch_sharder is None
+-        and runner.max_num_reqs == 1
+         and spec is not None
+         and spec.num_speculative_tokens == 7
+         and spec.draft_sample_method == "greedy"
+@@ -122,7 +125,7 @@
+         and not spec.enable_adaptive_verification
+         and type(runner.rejection_sampler) is RejectionSampler
+         and isinstance(runner.speculator, DFlash2Speculator)
+-        and runner.speculator.candidate_sampler.scores.shape == (1, 7, 16)
++        and runner.speculator.candidate_sampler.scores.shape[1:] == (7, 16)
+         and os.getenv("SM75_MOE_ROUTER_FUSE") == "1"
+     ):
+         logger.warning("SM75 DFlash2 depth inactive on this configuration")
+--- a/vllm/v1/worker/gpu/spec_decode/sm75_draft_w8.py
++++ b/vllm/v1/worker/gpu/spec_decode/sm75_draft_w8.py
+@@ -131,7 +131,6 @@
+         and runner.parallel_config.tensor_parallel_size == 2
+         and not runner.use_pp
+         and runner.batch_sharder is None
+-        and runner.max_num_reqs == 1
+         and spec is not None
+         and spec.draft_sample_method == "greedy"
+         and spec.rejection_sample_method == "standard"
+@@ -149,7 +148,7 @@
+     ids = local_vocab(get_tp_group().rank_in_group)
+     shard = load_shard(Path(config.model), ids, s.device)
+     if shard is None:
+-        logger.warning("SM75 DFlash2 W8 requires a v33 FP8 head with channel scales")
++        logger.warning("SM75 DFlash2 W8 requires an FP8 head with channel scales")
+         return False
+     s.model.compute_candidates = W8Head(s.model, ids, *shard)
+     logger.info("SM75 DFlash2 W8 candidate head enabled, %d rows per rank", ids.numel())
+--- a/vllm/v1/worker/gpu/model_runner.py
++++ b/vllm/v1/worker/gpu/model_runner.py
+@@ -2470,7 +2470,11 @@
+                     dp_sync_state=dp_sync_state,
+                     mm_inputs=mm_inputs,
+                 )
+-            if self.sm75_depth is not None and num_spec_tokens == 7:
++            if (
++                self.sm75_depth is not None
++                and input_batch.num_reqs == 1
++                and num_spec_tokens == 7
++            ):
+                 self.sm75_depth.ready_for = input_batch.req_ids[0]
+             if self.pcp_manager is not None:
+                 self.pcp_manager.sync_drafts(

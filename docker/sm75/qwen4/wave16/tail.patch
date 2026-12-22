@@ -1,0 +1,122 @@
+--- a/vllm/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py
++++ b/vllm/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py
+@@ -1789,7 +1789,12 @@
+                         _cidx = _sidx
+                         _nacc = None
+                         _max_q = 1
+-                    _sm75_gdn_ext.sm75_gdn_verify(
++                    _verify = _sm75_gdn_ext.sm75_gdn_verify
++                    if _is_pure_spec and _nat == _max_q == 8 and _cu.numel() == 2:
++                        _tail = getattr(self, "_sm75_gdn_verify", None)
++                        if _tail is not None and torch.cuda.is_current_stream_capturing():
++                            _verify = _tail
++                    _verify(
+                         mixed_qkv[:_nat],
+                         a[:_nat],
+                         b[:_nat],
+--- a/vllm/models/qwen4_exp/nvidia/qsa.py
++++ b/vllm/models/qwen4_exp/nvidia/qsa.py
+@@ -523,6 +523,9 @@
+                 qsa_sparse_paged_attention_decode_q4bms_sm75(
+                     query, kv_view, selected, attn_metadata.block_table,
+                     token_to_req, out, output_gate=output_gate,
++                    active=getattr(layer, "_sm75_qsa_depth", None)
++                    if num_tokens == 8 and not use_prefill_config
++                    else None,
+                 )
+             return output
+         if self.index_group is None:
+--- a/vllm/models/qwen4_exp/nvidia/ops/qsa.py
++++ b/vllm/models/qwen4_exp/nvidia/ops/qsa.py
+@@ -781,12 +781,20 @@
+     out: torch.Tensor,
+     *,
+     output_gate: torch.Tensor,
++    active: torch.Tensor | None = None,
+ ) -> torch.Tensor:
+     if q.shape[0] == 0:
+         return out
+     if _qsa_sm75_sparse is None:
+         raise RuntimeError("Q4-BMS KV cache requires _qsa_sm75_sparse extension")
+     attn_scale = q.shape[2] ** -0.5
++    if active is not None and torch.cuda.is_current_stream_capturing():
++        import _qwen4_sm75_qsa_tail as ext
++
++        return ext.qsa_sparse_paged_attention_decode_q4bms_sm75(
++            q, kv_cache, logical_indices, block_table, token_to_req,
++            output_gate.view_as(q), out, float(attn_scale), active,
++        )
+     return _qsa_sm75_sparse.qsa_sparse_paged_attention_decode_q4bms_sm75(
+         q,
+         kv_cache,
+--- a/vllm/models/qwen4_exp/nvidia/qsa_indexer.py
++++ b/vllm/models/qwen4_exp/nvidia/qsa_indexer.py
+@@ -459,7 +459,7 @@
+             if num_decodes * decode_query_len != num_decode_tokens:
+                 raise ValueError("QSA decode rows must form a uniform request batch")
+             decode_slice = slice(0, num_decode_tokens)
+-            qsa_select_paged_decode(
++            adjusted_visible = qsa_select_paged_decode(
+                 q[decode_slice],
+                 compressed_key_cache,
+                 compressed_metadata.block_table[:num_decodes],
+@@ -470,7 +470,12 @@
+                 block_indices[decode_slice],
+                 self.topk_backend,
+                 tune_sm75=self.tune_sm75,
++                active=getattr(attn, "_sm75_qsa_depth", None)
++                if decode_query_len == num_tokens == 8 and attn.sm75_q4bms
++                else None,
+             )
++            if adjusted_visible is not None:
++                visible_blocks = adjusted_visible
+
+         # Prefill requests follow the leading decode rows in the reordered batch.
+         if num_decode_tokens < num_tokens:
+--- a/vllm/models/qwen4_exp/nvidia/ops/qsa_indexer.py
++++ b/vllm/models/qwen4_exp/nvidia/ops/qsa_indexer.py
+@@ -648,9 +648,12 @@
+     topk_backend: str = "auto",
+     *,
+     tune_sm75: bool = False,
+-) -> None:
++    active: torch.Tensor | None = None,
++) -> torch.Tensor | None:
+     """Score and select compressed blocks for a request-major decode batch.
+
++    Return private visible lengths only when masking the tail of a K7 replay.
++
+     Args:
+         q: Query tensor shaped `[num_requests * decode_query_len, heads,
+             head_dim]`.
+@@ -676,12 +679,19 @@
+
+     columns = page_table.shape[1] * k_cache.shape[1]
+     logits = torch.empty((q.shape[0], columns), dtype=torch.float32, device=q.device)
++    adjusted_visible = None
+     if sm75_fp8:
+         if _qsa_sm75_sparse is None or decode_query_len > 8:
+             raise RuntimeError("SM75 FP8 indexer requires native decode of up to 8 rows")
+-        _qsa_sm75_sparse.qsa_indexer_decode_fp8_sm75(
+-            q, k_cache, page_table, visible_blocks, logits, decode_query_len
+-        )
++        args = q, k_cache, page_table, visible_blocks, logits, decode_query_len
++        if active is not None and torch.cuda.is_current_stream_capturing():
++            import _qwen4_sm75_qsa_tail as ext
++
++            adjusted_visible = torch.empty_like(visible_blocks)
++            ext.qsa_indexer_decode_fp8_sm75(*args, active, adjusted_visible)
++            visible_blocks = adjusted_visible
++        else:
++            _qsa_sm75_sparse.qsa_indexer_decode_fp8_sm75(*args)
+     else:
+         tiles_per_program = _decode_tiles_per_program(num_requests, columns)
+         grid = (
+@@ -719,6 +729,7 @@
+         topk_backend,
+         prefill=False,
+     )
++    return adjusted_visible
+
+
+ def _qsa_select_paged_prefill_sm75(
