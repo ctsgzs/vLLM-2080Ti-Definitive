@@ -1,0 +1,937 @@
+# vLLM 2080 Ti Definitive Edition (github.com/weicj), Qwen4 SM75.
+# Derived from 0005-sm75-dflash2-bf16-transport.patch, Qwen Flash selector
+# sharding, Wave 5, and cghgoe’s Split-KV change (#291) for multi-query SWA.
+--- a/vllm/model_executor/models/qwen3_dflash.py
++++ b/vllm/model_executor/models/qwen3_dflash.py
+@@ -279,6 +279,7 @@
+             query_pre_quantized=query_pre_quantized,
+         )
+         self.causal = causal
++        self.output_input_scale = 1.0
+         if current_platform.is_rocm():
+             from vllm.platforms.rocm import on_gfx1x
+             from vllm.v1.attention.backends.rocm_segmented_attn import (
+@@ -326,6 +327,8 @@
+         if self.v_scale is not None:
+             v = v * self.v_scale
+         attn_output = self.attn(q, k, v)
++        if self.output_input_scale != 1.0:
++            attn_output = attn_output / self.output_input_scale
+         output, _ = self.o_proj(attn_output)
+         return output
+
+--- a/vllm/model_executor/models/qwen3_dflash2.py
++++ b/vllm/model_executor/models/qwen3_dflash2.py
+@@ -1,5 +1,7 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++
++import os
+
+ import torch
+ import torch.nn.functional as F
+@@ -8,19 +10,34 @@
+ from vllm.compilation.backends import set_model_tag
+ from vllm.compilation.decorators import support_torch_compile
+ from vllm.config import CacheConfig, VllmConfig
++from vllm.distributed import (
++    get_tensor_model_parallel_rank,
++    get_tensor_model_parallel_world_size,
++    tensor_model_parallel_all_reduce,
++)
++from vllm.logger import init_logger
+ from vllm.model_executor.layers.linear import ReplicatedLinear
+ from vllm.model_executor.layers.logits_processor import LogitsProcessor
+ from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
++from vllm.model_executor.utils import copy_weight_, set_weight_attrs
+ from vllm.triton_utils import tl, triton
+ from vllm.utils.torch_utils import direct_register_custom_op
+ from vllm.v1.worker.gpu.spec_decode.dflash2.config import DFlash2SpeculatorConfig
+
++from .dflash2_sm75 import (
++    Sm75DFlash2MLP,
++    Sm75DFlash2ResidualNorm,
++    dflash2_sm75_residual_gain,
++    should_enable_dflash2_sm75,
++)
+ from .qwen3_dflash import (
+     DFlashQwen3DecoderLayer,
+     DFlashQwen3ForCausalLM,
+     DFlashQwen3Model,
+ )
+ from .utils import maybe_prefix
++
++logger = init_logger(__name__)
+
+
+ @triton.jit
+@@ -85,10 +102,11 @@
+     base: torch.Tensor,
+     block_size: int,
+     group_size: int,
++    output_fp32: bool,
+ ) -> torch.Tensor:
+     """DFlash2 grouped convolution adapted from LightSeek TokenSpeed PR #1399."""
+     num_rows, num_channels = x.shape
+-    output = torch.empty_like(x)
++    output = torch.empty_like(x, dtype=torch.float32 if output_fp32 else x.dtype)
+     if num_rows == 0:
+         return output
+
+@@ -120,8 +138,9 @@
+     base: torch.Tensor,
+     block_size: int,
+     group_size: int,
++    output_fp32: bool,
+ ) -> torch.Tensor:
+-    return torch.empty_like(x)
++    return torch.empty_like(x, dtype=torch.float32 if output_fp32 else x.dtype)
+
+
+ direct_register_custom_op(
+@@ -138,8 +157,11 @@
+     base: torch.Tensor,
+     block_size: int,
+     group_size: int,
++    output_fp32: bool,
+ ) -> torch.Tensor:
+-    return torch.ops.vllm.dflash2_grouped_conv(x, delta, base, block_size, group_size)
++    return torch.ops.vllm.dflash2_grouped_conv(
++        x, delta, base, block_size, group_size, output_fp32
++    )
+
+
+ def _grouped_conv(
+@@ -150,12 +172,33 @@
+     num_groups: int,
+     group_size: int,
+     taps: int,
++    output_dtype: torch.dtype | None = None,
+ ) -> torch.Tensor:
++    if output_dtype is None:
++        output_dtype = hidden_states.dtype
+     if hidden_states.is_cuda:
+-        return dflash2_grouped_conv(hidden_states, delta, base, block_size, group_size)
+-
+-    blocks = hidden_states.unflatten(-1, (num_groups, group_size))
+-    coefficients = base.view(1, taps, num_groups, group_size) + delta.unsqueeze(-1)
++        if output_dtype not in (hidden_states.dtype, torch.float32):
++            raise ValueError(
++                "DFlash2 CUDA grouped convolution only supports input or FP32 output."
++            )
++        return dflash2_grouped_conv(
++            hidden_states,
++            delta,
++            base,
++            block_size,
++            group_size,
++            output_dtype is torch.float32,
++        )
++    compute_dtype = (
++        torch.float32
++        if output_dtype is torch.float32 and hidden_states.dtype is torch.float16
++        else hidden_states.dtype
++    )
++    blocks = hidden_states.to(compute_dtype).unflatten(-1, (num_groups, group_size))
++    coefficients = (
++        base.to(compute_dtype).view(1, taps, num_groups, group_size)
++        + delta.to(compute_dtype).unsqueeze(-1)
++    )
+     output = coefficients[:, 0] * blocks
+     position = torch.arange(hidden_states.shape[0], device=hidden_states.device)
+     if block_size & (block_size - 1) == 0:
+@@ -165,7 +208,7 @@
+     for tap in range(1, taps):
+         shifted = F.pad(blocks[:-tap], (0, 0, 0, 0, tap, 0))
+         output += coefficients[:, tap] * shifted * (position >= tap).view(-1, 1, 1)
+-    return output.flatten(-2)
++    return output.flatten(-2).to(output_dtype)
+
+
+ class DFlashGroupedConv(nn.Module):
+@@ -203,7 +246,11 @@
+         )
+
+     def _convolve(
+-        self, hidden_states: torch.Tensor, delta: torch.Tensor, side: int
++        self,
++        hidden_states: torch.Tensor,
++        delta: torch.Tensor,
++        side: int,
++        output_dtype: torch.dtype | None = None,
+     ) -> torch.Tensor:
+         return _grouped_conv(
+             hidden_states,
+@@ -213,6 +260,7 @@
+             self.num_groups,
+             self.group_size,
+             self.taps,
++            output_dtype,
+         )
+
+     def prepare(self, hidden_states: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+@@ -222,9 +270,12 @@
+         return self._convolve(hidden_states, coefficients[:, 0], 0), coefficients[:, 1]
+
+     def finish(
+-        self, hidden_states: torch.Tensor, coefficients: torch.Tensor
++        self,
++        hidden_states: torch.Tensor,
++        coefficients: torch.Tensor,
++        output_dtype: torch.dtype | None = None,
+     ) -> torch.Tensor:
+-        return self._convolve(hidden_states, coefficients, 1)
++        return self._convolve(hidden_states, coefficients, 1, output_dtype)
+
+
+ class DFlash2Qwen3DecoderLayer(DFlashQwen3DecoderLayer):
+@@ -246,6 +297,19 @@
+             quant_config=quant_config,
+             prefix=prefix,
+         )
++        self.use_sm75_transport = quant_config is None and should_enable_dflash2_sm75(
++            config, vllm_config.model_config.dtype
++        )
++        if self.use_sm75_transport:
++            runtime_dtype = vllm_config.model_config.dtype
++            self.self_attn.output_input_scale = dflash2_sm75_residual_gain()
++            self.input_layernorm = Sm75DFlash2ResidualNorm(
++                config.hidden_size, config.rms_norm_eps, runtime_dtype
++            )
++            self.post_attention_layernorm = Sm75DFlash2ResidualNorm(
++                config.hidden_size, config.rms_norm_eps, runtime_dtype
++            )
++            self.mlp = Sm75DFlash2MLP(self.mlp)
+         from vllm.v1.worker.gpu.spec_decode.dflash.config import (
+             DFlashSpeculatorConfig,
+         )
+@@ -284,12 +348,17 @@
+
+         hidden_states, coefficients = self.attention_conv.prepare(hidden_states)
+         hidden_states = self.self_attn(positions=positions, hidden_states=hidden_states)
+-        hidden_states = self.attention_conv.finish(hidden_states, coefficients)
++        residual_dtype = torch.float32 if self.use_sm75_transport else None
++        hidden_states = self.attention_conv.finish(
++            hidden_states, coefficients, residual_dtype
++        )
+
+         hidden_states, residual = self.post_attention_layernorm(hidden_states, residual)
+         hidden_states, coefficients = self.mlp_conv.prepare(hidden_states)
+         hidden_states = self.mlp(hidden_states)
+-        hidden_states = self.mlp_conv.finish(hidden_states, coefficients)
++        hidden_states = self.mlp_conv.finish(
++            hidden_states, coefficients, residual_dtype
++        )
+         return hidden_states, residual
+
+
+@@ -307,6 +376,7 @@
+     NUM_STEPS: tl.constexpr,
+     TOP_K: tl.constexpr,
+     RANK: tl.constexpr,
++    ADD_UNARY: tl.constexpr,
+     BLOCK_K: tl.constexpr,
+     BLOCK_R: tl.constexpr,
+ ):
+@@ -345,9 +415,12 @@
+     )
+     weighted = predecessors.to(tl.float32) * hidden[None, :].to(tl.float32)
+     edges = tl.dot(weighted.to(successors.dtype), tl.trans(successors))
++    edges = edges.to(tl.float32)
++    if ADD_UNARY:
++        edges = unary[None, :].to(tl.float32) + edges
+     tl.store(
+         output_ptr + (position * TOP_K + k[:, None]) * TOP_K + k[None, :],
+-        unary[None, :].to(tl.float32) + edges.to(tl.float32),
++        edges,
+         mask=k_mask[:, None] & k_mask[None, :],
+     )
+
+@@ -364,6 +437,7 @@
+     unary_logits: torch.Tensor,
+     hidden: torch.Tensor,
+     anchor_token_ids: torch.Tensor,
++    add_unary: bool = True,
+ ) -> torch.Tensor:
+     output = _score_edges_output(candidate_ids)
+     num_reqs, steps, top_k = candidate_ids.shape
+@@ -383,6 +457,7 @@
+         NUM_STEPS=steps,
+         TOP_K=top_k,
+         RANK=rank,
++        ADD_UNARY=add_unary,
+         BLOCK_K=max(16, triton.next_power_of_2(top_k)),
+         BLOCK_R=max(16, triton.next_power_of_2(rank)),
+         num_warps=4,
+@@ -397,6 +472,7 @@
+     unary_logits: torch.Tensor,
+     hidden: torch.Tensor,
+     anchor_token_ids: torch.Tensor,
++    add_unary: bool = True,
+ ) -> torch.Tensor:
+     return _score_edges_output(candidate_ids)
+
+@@ -474,15 +550,38 @@
+         top_k: int,
+         params_dtype: torch.dtype,
+         prefix: str,
++        shard_codebooks: bool,
+     ) -> None:
+         super().__init__()
+         self.top_k = top_k
++        tp_size = get_tensor_model_parallel_world_size()
++        # Keep the original Triton dot path for ranks that cannot be sharded
++        # into full tensor-core fragments.
++        self.shard_codebooks = (
++            shard_codebooks and tp_size > 1 and rank % (16 * tp_size) == 0
++        )
++        self.local_rank_width = rank // tp_size if self.shard_codebooks else rank
++        self.feature_offset = (
++            get_tensor_model_parallel_rank() * self.local_rank_width
++            if self.shard_codebooks
++            else 0
++        )
+         self.predecessor_codebook = nn.Parameter(
+-            torch.empty(vocab_size, rank, dtype=params_dtype), requires_grad=False
++            torch.empty(vocab_size, self.local_rank_width, dtype=params_dtype),
++            requires_grad=False,
+         )
+         self.successor_codebook = nn.Parameter(
+-            torch.empty(vocab_size, rank, dtype=params_dtype), requires_grad=False
+-        )
++            torch.empty(vocab_size, self.local_rank_width, dtype=params_dtype),
++            requires_grad=False,
++        )
++        if self.shard_codebooks:
++            for codebook in (self.predecessor_codebook, self.successor_codebook):
++                set_weight_attrs(codebook, {"weight_loader": self.load_codebook_shard})
++            logger.info(
++                "DFlash2 selector TP-sharded codebooks: %d of %d features, %d bytes per GPU",
++                self.local_rank_width, rank,
++                2 * self.predecessor_codebook.numel() * self.predecessor_codebook.element_size(),
++            )
+         self.hidden_projection = ReplicatedLinear(
+             hidden_size,
+             rank,
+@@ -493,6 +592,12 @@
+             return_bias=False,
+         )
+
++    def load_codebook_shard(
++        self, parameter: nn.Parameter, loaded_weight: torch.Tensor
++    ) -> None:
++        local_weight = loaded_weight.narrow(1, self.feature_offset, self.local_rank_width)
++        copy_weight_(parameter.data, local_weight)
++
+     def forward(
+         self,
+         candidate_ids: torch.Tensor,
+@@ -501,6 +606,19 @@
+         anchor_token_ids: torch.Tensor,
+     ) -> torch.Tensor:
+         hidden = self.hidden_projection(hidden_states)
++        if self.shard_codebooks:
++            local_hidden = hidden.narrow(-1, self.feature_offset, self.local_rank_width)
++            partial_edges = torch.ops.vllm.dflash2_score_edges(
++                self.predecessor_codebook,
++                self.successor_codebook,
++                candidate_ids,
++                unary_logits,
++                local_hidden,
++                anchor_token_ids,
++                False,
++            )
++            edges = tensor_model_parallel_all_reduce(partial_edges)
++            return unary_logits.float().unsqueeze(-2) + edges
+         return _score_edges(
+             self.predecessor_codebook,
+             self.successor_codebook,
+@@ -527,6 +645,15 @@
+             start_layer_id=start_layer_id,
+             prefix=prefix,
+         )
++        if self.layers and self.layers[0].use_sm75_transport:
++            runtime_dtype = vllm_config.model_config.dtype
++            self.hidden_norm = Sm75DFlash2ResidualNorm(
++                self.config.hidden_size, self.config.rms_norm_eps, runtime_dtype
++            )
++            self.norm = Sm75DFlash2ResidualNorm(
++                self.config.hidden_size, self.config.rms_norm_eps, runtime_dtype
++            )
++            logger.info("Enabled native DFlash2 BF16 transport for SM75.")
+         draft_config = self.config.dflash_config
+         self.input_embedding_scale = float(
+             draft_config.get("input_embedding_scale", 1.0)
+@@ -540,10 +667,28 @@
+                 top_k=int(draft_config["selector_top_k"]),
+                 params_dtype=vllm_config.model_config.dtype,
+                 prefix=maybe_prefix(prefix, "candidate_selector"),
++                shard_codebooks=(
++                    os.getenv("SM75_DFLASH2_OPT", "0") == "1"
++                    and vllm_config.model_config.architecture
++                    == "Qwen4MoeForConditionalGeneration"
++                    and vllm_config.parallel_config.tensor_parallel_size == 2
++                ),
+             )
+
+     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
+         return super().embed_input_ids(input_ids) * self.input_embedding_scale
++
++    def _normalize_context_states(self, context_states: torch.Tensor) -> torch.Tensor:
++        if self.layers and self.layers[0].use_sm75_transport:
++            return self.hidden_norm(context_states)
++        return super()._normalize_context_states(context_states)
++
++    def initialize_sm75_transport(self) -> None:
++        """Finish SM75 scale setup once row-parallel weights have loaded."""
++        for layer in self.layers:
++            if layer.use_sm75_transport:
++                assert isinstance(layer.mlp, Sm75DFlash2MLP)
++                layer.mlp.initialize_down_projection_bound()
+
+
+ class DFlash2Qwen3ForCausalLM(DFlashQwen3ForCausalLM):
+@@ -571,5 +716,9 @@
+             self.lm_head, hidden_states, self.model.candidate_selector.top_k
+         )
+
++    def process_weights_after_loading(self) -> None:
++        super().process_weights_after_loading()
++        self.model.initialize_sm75_transport()
++
+
+ EntryClass = DFlash2Qwen3ForCausalLM
+--- /dev/null
++++ b/vllm/model_executor/models/dflash2_sm75.py
+@@ -0,0 +1,383 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""SM75 numerical codec for BF16-trained Qwen DFlash2 drafts.
++
++The DFlash2 checkpoint has BF16 activation boundaries, while a Turing worker
++executes its dense layers in FP16.  The codec makes that cross-dtype contract
++explicit: activation values are rounded at the trained boundaries, the MLP
++wire payload is row-scaled before FP16 storage, and the residual state remains
++in FP32.  It is deliberately a DFlash2-only SM75 path.
++"""
++
++from __future__ import annotations
++
++import os
++
++import torch
++from torch import nn
++
++from vllm.distributed.communication_op import tensor_model_parallel_all_gather
++from vllm.triton_utils import tl, triton
++
++_ACTIVATION_GAIN = 32.0
++_RESIDUAL_GAIN = 256.0
++_HALF_PAYLOAD_LIMIT = 32752.0
++
++
++def synchronize_dflash2_mlp_scales(
++    payload: torch.Tensor, scales: torch.Tensor, tp_size: int
++) -> tuple[torch.Tensor, torch.Tensor]:
++    """Put TP partials in one scale domain before row-parallel reduction."""
++    if tp_size <= 1:
++        return payload, scales
++    gathered_scales = tensor_model_parallel_all_gather(scales, dim=0)
++    shared_scales = gathered_scales.view(tp_size, -1).amax(dim=0)
++    scale_ratio = (scales / shared_scales).to(payload.dtype).unsqueeze(-1)
++    return payload * scale_ratio, shared_scales
++
++
++def should_enable_dflash2_sm75(config: object, runtime_dtype: torch.dtype) -> bool:
++    """Select the codec only for the BF16 DFlash2 checkpoint on Turing."""
++    if os.getenv("VLLM_DFLASH2_SM75_TRANSPORT", "1") == "0":
++        return False
++    if runtime_dtype is not torch.float16 or not torch.cuda.is_available():
++        return False
++
++    checkpoint_dtype = getattr(config, "torch_dtype", None)
++    if checkpoint_dtype is None:
++        checkpoint_dtype = getattr(config, "dtype", None)
++    is_bf16_checkpoint = checkpoint_dtype is torch.bfloat16 or str(
++        checkpoint_dtype
++    ).lower() in {"bf16", "bfloat16", "torch.bfloat16"}
++    return is_bf16_checkpoint and torch.cuda.get_device_capability() == (7, 5)
++
++
++def _round_to_bf16(value: torch.Tensor) -> torch.Tensor:
++    return value.to(torch.bfloat16).float()
++
++
++@triton.jit
++def _bf16_rne(value):
++    """Keep BF16 precision in an FP32 Triton register."""
++    word = value.to(tl.uint32, bitcast=True)
++    tie = (word >> 16) & 1
++    rounded_word = (word + 0x7FFF + tie) & 0xFFFF0000
++    return rounded_word.to(tl.float32, bitcast=True)
++
++
++@triton.jit
++def _sm75_encode_mlp_rows(
++    source_ptr,
++    payload_ptr,
++    scale_ptr,
++    down_projection_l2_bound,
++    intermediate_width: tl.constexpr,
++    activation_gain: tl.constexpr,
++    payload_limit: tl.constexpr,
++    accumulation_limit: tl.constexpr,
++    BLOCK: tl.constexpr,
++):
++    token = tl.program_id(0).to(tl.int64)
++    lane = tl.arange(0, BLOCK)
++    valid = lane < intermediate_width
++    input_base = token * (2 * intermediate_width) + lane
++
++    gate = tl.load(source_ptr + input_base, mask=valid, other=0.0).to(tl.float32)
++    value = tl.load(
++        source_ptr + input_base + intermediate_width, mask=valid, other=0.0
++    ).to(tl.float32)
++    gate = _bf16_rne(gate * activation_gain)
++    value = _bf16_rne(value * activation_gain)
++    gated = _bf16_rne(gate * tl.sigmoid(gate))
++    product = _bf16_rne(gated * value)
++
++    largest = tl.max(tl.abs(product), axis=0)
++    product_l2 = tl.sqrt(tl.sum(product * product, axis=0))
++    required_scale = tl.maximum(
++        largest / payload_limit,
++        product_l2 * down_projection_l2_bound / accumulation_limit,
++    )
++    exponent = tl.ceil(tl.log2(tl.maximum(required_scale, 1.0)))
++    row_scale = tl.exp2(exponent)
++    tl.store(scale_ptr + token, row_scale)
++    tl.store(
++        payload_ptr + token * intermediate_width + lane,
++        product / row_scale,
++        mask=valid,
++    )
++
++
++@triton.jit
++def _sm75_restore_mlp_rows(
++    payload_ptr,
++    scale_ptr,
++    restored_ptr,
++    row_width: tl.constexpr,
++    residual_gain: tl.constexpr,
++    BLOCK: tl.constexpr,
++):
++    token = tl.program_id(0).to(tl.int64)
++    lane = tl.arange(0, BLOCK)
++    valid = lane < row_width
++    offsets = token * row_width + lane
++    payload = tl.load(payload_ptr + offsets, mask=valid, other=0.0).to(tl.float32)
++    multiplier = tl.load(scale_ptr + token).to(tl.float32) / residual_gain
++    tl.store(restored_ptr + offsets, payload * multiplier, mask=valid)
++
++
++@triton.jit
++def _sm75_residual_norm(
++    output_ptr,
++    state_ptr,
++    input_ptr,
++    residual_ptr,
++    weight_ptr,
++    hidden_size: tl.constexpr,
++    epsilon: tl.constexpr,
++    residual_gain: tl.constexpr,
++    WRITES_STATE: tl.constexpr,
++    BLOCK: tl.constexpr,
++):
++    token = tl.program_id(0).to(tl.int64)
++    lane = tl.arange(0, BLOCK)
++    valid = lane < hidden_size
++    offsets = token * hidden_size + lane
++    state = tl.load(input_ptr + offsets, mask=valid, other=0.0).to(tl.float32)
++    if WRITES_STATE:
++        residual = tl.load(residual_ptr + offsets, mask=valid, other=0.0).to(
++            tl.float32
++        )
++        state = _bf16_rne(state * residual_gain + residual)
++        tl.store(state_ptr + offsets, state, mask=valid)
++
++    mean_square = tl.sum(state * state, axis=0) / hidden_size
++    inverse_rms = tl.rsqrt(mean_square + epsilon)
++    weight = tl.load(weight_ptr + lane, mask=valid, other=0.0).to(tl.float32)
++    normalized = _bf16_rne(state * inverse_rms * _bf16_rne(weight))
++    tl.store(output_ptr + offsets, normalized, mask=valid)
++
++
++def _block_size(width: int) -> int:
++    block = triton.next_power_of_2(width)
++    if block > 65536:
++        raise ValueError(f"DFlash2 SM75 row width {width} exceeds codec limits.")
++    return block
++
++
++def _num_warps(width: int) -> int:
++    if width <= 1024:
++        return 4
++    if width <= 8192:
++        return 8
++    return 16
++
++
++def _encode_reference(
++    gate_up: torch.Tensor,
++    down_projection_l2_bound: float,
++    accumulation_limit: float,
++) -> tuple[torch.Tensor, torch.Tensor]:
++    gate, value = gate_up.float().chunk(2, dim=-1)
++    gate = _round_to_bf16(gate * _ACTIVATION_GAIN)
++    value = _round_to_bf16(value * _ACTIVATION_GAIN)
++    product = _round_to_bf16(_round_to_bf16(gate * torch.sigmoid(gate)) * value)
++    product_l2 = torch.linalg.vector_norm(product, dim=-1)
++    required_scale = torch.maximum(
++        product.abs().amax(dim=-1) / _HALF_PAYLOAD_LIMIT,
++        product_l2 * down_projection_l2_bound / accumulation_limit,
++    )
++    scale = torch.exp2(
++        torch.ceil(
++            torch.log2(torch.maximum(required_scale, torch.ones_like(required_scale)))
++        )
++    )
++    return (product / scale.unsqueeze(-1)).to(gate_up.dtype), scale
++
++
++def encode_dflash2_mlp_sm75(
++    gate_up: torch.Tensor,
++    *,
++    down_projection_l2_bound: float = 0.0,
++    accumulation_limit: float = _HALF_PAYLOAD_LIMIT,
++) -> tuple[torch.Tensor, torch.Tensor]:
++    """Encode BF16 SwiGLU rows without overflowing a FP16 down projection.
++
++    ``down_projection_l2_bound`` is the maximum L2 norm of one local output
++    row in the following row-parallel projection.  Cauchy-Schwarz makes the
++    resulting scale a conservative bound on every local partial sum.
++    """
++    if gate_up.ndim < 2 or gate_up.shape[-1] % 2:
++        raise ValueError(
++            "DFlash2 SM75 MLP input must be [..., 2 * intermediate_size], "
++            f"got {tuple(gate_up.shape)}."
++        )
++    if down_projection_l2_bound < 0 or accumulation_limit <= 0:
++        raise ValueError("DFlash2 SM75 projection bounds must be positive.")
++    if not gate_up.is_cuda:
++        return _encode_reference(
++            gate_up, down_projection_l2_bound, accumulation_limit
++        )
++    if gate_up.dtype is not torch.float16:
++        raise ValueError("DFlash2 SM75 MLP codec requires FP16 CUDA inputs.")
++
++    source = gate_up.contiguous()
++    width = source.shape[-1] // 2
++    rows = source.numel() // (2 * width)
++    payload = torch.empty(
++        (*source.shape[:-1], width), dtype=source.dtype, device=source.device
++    )
++    scales = torch.empty(rows, dtype=torch.float32, device=source.device)
++    _sm75_encode_mlp_rows[(rows,)](
++        source,
++        payload,
++        scales,
++        down_projection_l2_bound,
++        intermediate_width=width,
++        activation_gain=_ACTIVATION_GAIN,
++        payload_limit=_HALF_PAYLOAD_LIMIT,
++        accumulation_limit=accumulation_limit,
++        BLOCK=_block_size(width),
++        num_warps=_num_warps(width),
++    )
++    return payload, scales
++
++
++def restore_dflash2_mlp_sm75(
++    projected: torch.Tensor, scales: torch.Tensor
++) -> torch.Tensor:
++    """Decode an MLP projection into the wide residual representation."""
++    if projected.ndim < 2:
++        raise ValueError("DFlash2 SM75 projected MLP output must have rows.")
++    width = projected.shape[-1]
++    rows = projected.numel() // width
++    if scales.numel() != rows:
++        raise ValueError("DFlash2 SM75 MLP scale count does not match its rows.")
++    if not projected.is_cuda:
++        return (
++            projected.float() * (scales.reshape(-1, 1) / _RESIDUAL_GAIN)
++        ).to(projected.dtype)
++    if projected.dtype is not torch.float16:
++        raise ValueError("DFlash2 SM75 MLP restore requires FP16 CUDA inputs.")
++
++    source = projected.contiguous()
++    restored = torch.empty_like(source)
++    _sm75_restore_mlp_rows[(rows,)](
++        source,
++        scales,
++        restored,
++        row_width=width,
++        residual_gain=_RESIDUAL_GAIN,
++        BLOCK=_block_size(width),
++        num_warps=_num_warps(width),
++    )
++    return restored
++
++
++class Sm75DFlash2ResidualNorm(nn.Module):
++    """RMSNorm that bridges FP16 layers and DFlash2's wide residual state."""
++
++    def __init__(self, hidden_size: int, eps: float, dtype: torch.dtype) -> None:
++        super().__init__()
++        self.hidden_size = hidden_size
++        self.variance_epsilon = eps
++        self.weight = nn.Parameter(
++            torch.ones(hidden_size, dtype=dtype), requires_grad=False
++        )
++
++    def _run_reference(
++        self, x: torch.Tensor, residual: torch.Tensor | None
++    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
++        state = x.float()
++        if residual is not None:
++            state = _round_to_bf16(state * _RESIDUAL_GAIN + residual.float())
++        output = _round_to_bf16(
++            state
++            * torch.rsqrt(
++                state.square().mean(dim=-1, keepdim=True) + self.variance_epsilon
++            )
++            * _round_to_bf16(self.weight.float())
++        ).to(self.weight.dtype)
++        return output if residual is None else (output, state)
++
++    def forward(
++        self, x: torch.Tensor, residual: torch.Tensor | None = None
++    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
++        if not x.is_cuda:
++            return self._run_reference(x, residual)
++        if x.dtype not in (torch.float16, torch.float32):
++            raise ValueError("DFlash2 SM75 RMSNorm requires FP16 or FP32 CUDA inputs.")
++
++        source = x.contiguous()
++        incoming_state = residual.contiguous() if residual is not None else source
++        rows = source.numel() // self.hidden_size
++        output = torch.empty_like(source, dtype=self.weight.dtype)
++        next_state = (
++            torch.empty_like(source, dtype=torch.float32)
++            if residual is not None
++            else output
++        )
++        _sm75_residual_norm[(rows,)](
++            output,
++            next_state,
++            source,
++            incoming_state,
++            self.weight,
++            hidden_size=self.hidden_size,
++            epsilon=self.variance_epsilon,
++            residual_gain=_RESIDUAL_GAIN,
++            WRITES_STATE=residual is not None,
++            BLOCK=_block_size(self.hidden_size),
++            num_warps=_num_warps(self.hidden_size),
++        )
++        return output if residual is None else (output, next_state)
++
++
++class Sm75DFlash2MLP(nn.Module):
++    """SM75 implementation of DFlash2's BF16-trained SwiGLU transport."""
++
++    def __init__(self, mlp: nn.Module) -> None:
++        super().__init__()
++        self.gate_up_proj = mlp.gate_up_proj
++        self.down_proj = mlp.down_proj
++        self._down_projection_l2_bound: float | None = None
++        self._accumulation_limit: float | None = None
++
++    def initialize_down_projection_bound(self) -> None:
++        """Derive a finite FP16 partial-sum bound from loaded local weights."""
++        weight = getattr(self.down_proj, "weight", None)
++        if not isinstance(weight, torch.Tensor) or weight.ndim != 2:
++            raise ValueError(
++                "DFlash2 SM75 transport requires an unquantized 2-D down projection."
++            )
++        tp_size = max(1, int(getattr(self.down_proj, "tp_size", 1)))
++        with torch.no_grad():
++            self._down_projection_l2_bound = float(
++                torch.linalg.vector_norm(weight.float(), dim=1).amax().item()
++            )
++        # Each rank contributes a FP16 tensor to the row-parallel all-reduce.
++        self._accumulation_limit = _HALF_PAYLOAD_LIMIT / tp_size
++
++    def forward(self, x: torch.Tensor) -> torch.Tensor:
++        if (
++            self._down_projection_l2_bound is None
++            or self._accumulation_limit is None
++        ):
++            raise RuntimeError(
++                "DFlash2 SM75 projection bounds were not initialized after "
++                "loading weights."
++            )
++        gate_up, _ = self.gate_up_proj(x / _ACTIVATION_GAIN)
++        payload, scales = encode_dflash2_mlp_sm75(
++            gate_up,
++            down_projection_l2_bound=self._down_projection_l2_bound,
++            accumulation_limit=self._accumulation_limit,
++        )
++        payload, scales = synchronize_dflash2_mlp_scales(
++            payload, scales, int(getattr(self.down_proj, "tp_size", 1))
++        )
++        projected, _ = self.down_proj(payload)
++        return restore_dflash2_mlp_sm75(projected, scales)
++
++
++def dflash2_sm75_residual_gain() -> float:
++    return _RESIDUAL_GAIN
+--- a/vllm/v1/attention/ops/triton_attention_helpers.py
++++ b/vllm/v1/attention/ops/triton_attention_helpers.py
+@@ -149,6 +149,7 @@
+     SLIDING_WINDOW: tl.constexpr,
+     TILE_SIZE: tl.constexpr,
+     WINDOW_SEGMENTS: tl.constexpr,
++    SPLIT_ACTIVE_WINDOW: tl.constexpr = False,
+ ):
+     """Split-K (3D) segment layout of one sequence.
+
+@@ -169,6 +170,10 @@
+         num_tiles = cdiv_fn(seq_len, TILE_SIZE)
+     tiles_per_segment = cdiv_fn(num_tiles, NUM_SEGMENTS)
+     num_active = cdiv_fn(num_tiles, tiles_per_segment)
++    if SPLIT_ACTIVE_WINDOW:
++        # Multi-query SWA partitions the pruned tile range per query block.
++        # For a long sequence all segments write a partial, possibly empty.
++        num_active = tl.where(seq_len > SLIDING_WINDOW, NUM_SEGMENTS, num_active)
+     return base_tile, tiles_per_segment, num_active
+
+
+@@ -197,6 +202,7 @@
+     mm_prefix_range_ptr=None,
+     seq_idx=0,
+     segm_base_tile_or_0=0,
++    ACTIVE_SEGMENTS: tl.constexpr = 0,
+ ):
+     """Compute the tile-loop bounds `(loop_lo, loop_hi)` and the
+     derived `max_seq_prefix_len` used for per-tile masking.
+@@ -306,9 +312,14 @@
+         tile_end = tl.minimum((last_allowed_key // TILE_SIZE) + 1, num_tiles)
+
+     if IS_3D:
+-        segm_lo = segm_base_tile_or_0 + segm_idx_or_0 * tiles_per_segment_or_0
+-        loop_lo = max(segm_lo, tile_start)
+-        loop_hi = min(segm_lo + tiles_per_segment_or_0, tile_end)
++        if ACTIVE_SEGMENTS > 0 and seq_len > SLIDING_WINDOW:
++            active_tiles = tl.maximum(0, tile_end - tile_start)
++            loop_lo = tile_start + segm_idx_or_0 * active_tiles // ACTIVE_SEGMENTS
++            loop_hi = tile_start + (segm_idx_or_0 + 1) * active_tiles // ACTIVE_SEGMENTS
++        else:
++            segm_lo = segm_base_tile_or_0 + segm_idx_or_0 * tiles_per_segment_or_0
++            loop_lo = max(segm_lo, tile_start)
++            loop_hi = min(segm_lo + tiles_per_segment_or_0, tile_end)
+     else:
+         loop_lo = tile_start
+         loop_hi = tile_end
+--- a/vllm/v1/attention/ops/triton_unified_attention.py
++++ b/vllm/v1/attention/ops/triton_unified_attention.py
+@@ -411,6 +411,7 @@
+     # window. Enabled by the launcher for plain causal sliding windows only;
+     # ``reduce_segments`` must be launched with the same value.
+     WINDOW_SEGMENTS: tl.constexpr = False,
++    SPLIT_ACTIVE_WINDOW: tl.constexpr = False,
+     # Per-token-head K/V alignment and offset of V from K (kv_tile_alignment).
+     v_cache_delta: tl.int64 = 0,
+     K_ALIGN: tl.constexpr = 1,
+@@ -459,7 +460,12 @@
+
+     if IS_3D:
+         segm_base_tile, tiles_per_segment, num_active_segments = split_k_segment_layout(
+-            seq_len, NUM_SEGMENTS_PER_SEQ, SLIDING_WINDOW, TILE_SIZE, WINDOW_SEGMENTS
++            seq_len,
++            NUM_SEGMENTS_PER_SEQ,
++            SLIDING_WINDOW,
++            TILE_SIZE,
++            WINDOW_SEGMENTS,
++            SPLIT_ACTIVE_WINDOW,
+         )
+         if segm_idx >= num_active_segments:
+             return
+@@ -561,6 +567,7 @@
+         mm_prefix_range_ptr,
+         seq_idx,
+         segm_base_tile_or_0=segm_base_tile,
++        ACTIVE_SEGMENTS=NUM_SEGMENTS_PER_SEQ if SPLIT_ACTIVE_WINDOW else 0,
+     )
+
+     # iterate through tiles (now limited to the sliding window range)
+@@ -862,6 +869,7 @@
+     # Must match the WINDOW_SEGMENTS / SLIDING_WINDOW the segments were
+     # produced with (see kernel_unified_attention).
+     WINDOW_SEGMENTS: tl.constexpr = False,
++    SPLIT_ACTIVE_WINDOW: tl.constexpr = False,
+     SLIDING_WINDOW: tl.constexpr = 0,
+ ):
+     query_token_idx = tl.program_id(0)
+@@ -882,7 +890,12 @@
+
+     # number of segments for this particular sequence
+     _, _, act_num_segments = split_k_segment_layout(
+-        seq_len, NUM_SEGMENTS_PER_SEQ, SLIDING_WINDOW, TILE_SIZE, WINDOW_SEGMENTS
++        seq_len,
++        NUM_SEGMENTS_PER_SEQ,
++        SLIDING_WINDOW,
++        TILE_SIZE,
++        WINDOW_SEGMENTS,
++        SPLIT_ACTIVE_WINDOW,
+     )
+
+     # create masks for subsequent loads
+@@ -920,7 +933,7 @@
+     )
+     segm_output = tl.load(
+         segm_output_ptr + segm_output_offset,
+-        mask=segm_mask[:, None] & dim_mask[None, :],
++        mask=valid_segment[:, None] & dim_mask[None, :],
+         other=0.0,
+     )
+     segm_output *= segment_scale[:, None]
+@@ -1432,6 +1445,18 @@
+         and not use_rswa
+     )
+
++    # DFlash2 verifies multiple queries. Divide the actual pruned range for
++    # each query block so the first queries keep their own left window edge.
++    split_active_window = (
++        use_3d
++        and window_aware_segments
++        and max_seqlen_q > 1
++        and sliding_window_val > 0
++        and chunk_lookback < 0
++        and not use_rswa
++        and current_platform.is_device_capability(75)
++    )
++
+     # The kernel signature is the same for 2D and 3D — only the launch
+     # grid + a handful of constexpr toggles differ.  Per-token-head scale
+     # caches and their strides are passed as ``None`` when the
+@@ -1551,6 +1576,7 @@
+         USE_TD_QO=use_td_qo,
+         MM_PREFIX_CLAMP_SW=mm_prefix_clamp_sliding_window,
+         WINDOW_SEGMENTS=window_segments,
++        SPLIT_ACTIVE_WINDOW=split_active_window,
+         v_cache_delta=v_cache_delta,
+         K_ALIGN=k_align,
+         V_ALIGN=v_align,
+@@ -1577,6 +1603,9 @@
+             BLOCK_Q=BLOCK_Q,
+             NUM_SEGMENTS_PER_SEQ=num_par_softmax_segments,
+             WINDOW_SEGMENTS=window_segments,
+-            SLIDING_WINDOW=sliding_window_val if window_segments else 0,
++            SPLIT_ACTIVE_WINDOW=split_active_window,
++            SLIDING_WINDOW=(
++                sliding_window_val if window_segments or split_active_window else 0
++            ),
+             USE_FP8=output_scale is not None,
+         )

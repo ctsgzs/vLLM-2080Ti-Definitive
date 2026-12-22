@@ -8,7 +8,16 @@
 #   - Optional persistent NVMe SSD Disk KV Cache (OffloadingConnector + TieringOffloadingSpec)
 set -euo pipefail
 
-IMAGE="${IMAGE:-vllm-2080ti:0.3.4-vllm0.34.0}"
+# The v35 SM75 port uses the 0.35 CLI and its own disk cache namespace.
+if [[ "${SM75_VLLM_035:-0}" == 1 ]]; then
+  IMAGE="${IMAGE:-vllm-local:qwen4-035}"
+  MAMBA_ARGS=()
+  MM_LONGEST_EDGE=1310720
+else
+  IMAGE="${IMAGE:-vllm-2080ti:0.3.4-vllm0.34.0}"
+  MAMBA_ARGS=(--mamba-cache-mode align)
+  MM_LONGEST_EDGE=1048576
+fi
 CONTAINER_NAME="${CONTAINER_NAME:-qwen4-35b-sm75}"
 GPU_DEVICES="${GPU_DEVICES:-0,1}"
 HOST="${HOST:-0.0.0.0}"
@@ -58,6 +67,15 @@ else
 fi
 # Keep CPU staging ring modest (512 MiB) so Linux page cache keeps the PLE table resident
 KV_CPU_STAGING_BYTES="${KV_CPU_STAGING_BYTES:-536870912}"
+
+if [[ "${SM75_VLLM_035:-0}" == 1 ]]; then
+  if [[ "$Q4BMS_KV" != 1 || "$INDEXER_FP8" != 1 || "$DFLASH2_DRAFT_TOKENS" != 7 ]]; then
+    echo "The 0.35 port requires Q4BMS_KV=1 INDEXER_FP8=1 and 7 DFlash2 drafts." >&2
+    exit 2
+  fi
+  KV_FORMAT_SUBDIR="${KV_FORMAT_SUBDIR}-vllm035"
+  CACHE_ROOT="$CACHE_ROOT/vllm035"
+fi
 
 mkdir -p "$CACHE_ROOT"
 EXTRA_DOCKER_ARGS=()
@@ -156,7 +174,7 @@ docker run -d \
   --pipeline-parallel-size 1 \
   --quantization compressed-tensors \
   --kv-cache-dtype fp8 \
-  --mamba-cache-mode align \
+  "${MAMBA_ARGS[@]}" \
   --enable-prefix-caching \
   --enable-prompt-tokens-details \
   --disable-log-stats \
@@ -164,7 +182,7 @@ docker run -d \
   --tool-call-parser qwen4 \
   --enable-auto-tool-choice \
   --limit-mm-per-prompt '{"image":64,"video":0,"audio":0}' \
-  --mm-processor-kwargs '{"size":{"shortest_edge":65536,"longest_edge":1048576}}' \
+  --mm-processor-kwargs '{"size":{"shortest_edge":65536,"longest_edge":'"$MM_LONGEST_EDGE"'}}' \
   --additional-config '{"gdn_prefill_backend":"flashqla_legacy"}' \
   --per-request-spec-decode-metrics detailed \
   --speculative-config "{\"method\":\"dflash\",\"num_speculative_tokens\":${DFLASH2_DRAFT_TOKENS},\"model\":\"${DFLASH2_MODEL_DIR}\",\"attention_backend\":\"TRITON_ATTN\",\"kv_cache_dtype\":\"float16\",\"draft_sample_method\":\"greedy\"}" \

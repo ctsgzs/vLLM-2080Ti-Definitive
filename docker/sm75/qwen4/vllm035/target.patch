@@ -1,0 +1,1712 @@
+--- a/vllm/config/engram.py
++++ b/vllm/config/engram.py
+@@ -24,6 +24,7 @@
+     "HYV4FlashVLForConditionalGeneration": "engram_layer_ids",
+     "Qwen4ExpForCausalLM": "ple_layer_ids",
+     "Qwen4ExpForConditionalGeneration": "ple_layer_ids",
++    "Qwen4MoeForConditionalGeneration": "ple_layer_ids",
+ }
+ # Fields of models whose tables an Engram pool can split (`peer_group_size`).
+ _PEER_GROUP_FIELDS = {"engram_layer_ids", "ple_layer_ids"}
+--- a/vllm/config/model.py
++++ b/vllm/config/model.py
+@@ -822,6 +822,8 @@
+                 self.tokenizer_mode = "kimi_k3"
+             elif arch == "HYV4VLForConditionalGeneration":
+                 self.tokenizer_mode = "hy_v4"
++            elif arch == "Qwen4MoeForConditionalGeneration":
++                self.tokenizer_mode = "qwen4"
+             elif arch == "DeepseekV32ForCausalLM":
+                 self.tokenizer_mode = "deepseek_v32"
+             elif arch in (
+--- a/vllm/config/vllm.py
++++ b/vllm/config/vllm.py
+@@ -133,6 +133,7 @@
+         "MuseSparkForConditionalGeneration",
+         "Qwen4ExpForCausalLM",
+         "Qwen4ExpForConditionalGeneration",
++        "Qwen4MoeForConditionalGeneration",
+         "Qwen4ExpMTP",
+         "Step5ForCausalLM",
+         "Step5ForConditionalGeneration",
+--- a/vllm/model_executor/kernels/linear/scaled_mm/humming.py
++++ b/vllm/model_executor/kernels/linear/scaled_mm/humming.py
+@@ -38,8 +38,10 @@
+         if not has_humming():
+             return False, "Humming is not installed"
+
+-        if not current_platform.has_device_capability(75):
+-            return False, "Humming only supported on SM75+"
++        # Use Marlin for FP8 weight-only layers on Turing. Mixed FP8/NVFP4
++        # checkpoints also go through this selection for their FP8 layers.
++        if not current_platform.has_device_capability(80):
++            return False, "Humming FP8 W8A16 requires SM80+"
+
+         return True, None
+
+--- a/vllm/model_executor/layers/fused_moe/runner/moe_runner.py
++++ b/vllm/model_executor/layers/fused_moe/runner/moe_runner.py
+@@ -4,9 +4,16 @@
+ from contextlib import nullcontext
+ from typing import TYPE_CHECKING, cast
+
++import os
++
+ import torch
+ import torch.nn.functional as F
+
++try:
++    import _qwen4_sm75_decode as _sm75_router_ext
++except ImportError:
++    _sm75_router_ext = None
++
+ from vllm.config import VllmConfig, get_current_vllm_config
+ from vllm.config.parallel import ExpertPlacementStrategy
+ from vllm.distributed import (
+@@ -681,12 +688,40 @@
+         else:
+             assert hidden_states_scale is None
+             # Modular kernels: select experts first, then call routed_experts
+-            topk_weights, topk_ids = self.router.select_experts(
+-                hidden_states=hidden_states,
+-                router_logits=router_logits,
+-                topk_indices_dtype=self._quant_method.topk_indices_dtype,
+-                input_ids=input_ids,
+-            )
++            if router_logits is None and getattr(self, "_sm75_router_fused_active", False):
++                _m = hidden_states.shape[0]
++                _scratch = getattr(self, "_sm75_router_scratch", None)
++                if _scratch is None or _scratch.device != hidden_states.device:
++                    _scratch = torch.empty(
++                        (16, 256), dtype=torch.float32, device=hidden_states.device
++                    )
++                    self._sm75_router_scratch = _scratch
++                topk_weights = torch.empty(
++                    (_m, 8), dtype=torch.float32, device=hidden_states.device
++                )
++                topk_ids = torch.empty(
++                    (_m, 8), dtype=torch.int32, device=hidden_states.device
++                )
++                _sm75_router_ext.sm75_moe_router_topk(
++                    hidden_states,
++                    self.gate.weight,
++                    _scratch,
++                    topk_weights,
++                    topk_ids,
++                    8,
++                    bool(getattr(self.router, "renormalize", True)),
++                )
++                if self._quant_method.topk_indices_dtype is not None and (
++                    topk_ids.dtype != self._quant_method.topk_indices_dtype
++                ):
++                    topk_ids = topk_ids.to(self._quant_method.topk_indices_dtype)
++            else:
++                topk_weights, topk_ids = self.router.select_experts(
++                    hidden_states=hidden_states,
++                    router_logits=router_logits,
++                    topk_indices_dtype=self._quant_method.topk_indices_dtype,
++                    input_ids=input_ids,
++                )
+
+             fused_out = self.routed_experts.forward_modular(
+                 x=hidden_states,
+@@ -998,8 +1033,28 @@
+         # If the Runner holds the gate, apply it after the stream sync,
+         # so it can run overlapped with the
+         # NOTE: in future PR, MoE runner will always hold the gate.
++        self._sm75_router_fused_active = False
+         if self.gate is not None:
+-            if self._fse_fuse_gate:
++            _can_sm75_router = (
++                _sm75_router_ext is not None
++                and os.getenv("SM75_MOE_ROUTER_FUSE", "0") == "1"
++                and not self._fse_fuse_gate
++                and not self.routed_experts.quant_method.is_monolithic
++                and not self.moe_config.is_sequence_parallel
++                and hidden_states.dtype == torch.float16
++                and hidden_states.is_contiguous()
++                and 1 <= hidden_states.shape[0] <= 16
++                and hasattr(self.gate, "weight")
++                and self.gate.weight.dtype == torch.float16
++                and tuple(self.gate.weight.shape) == (256, 2048)
++                and getattr(self.router, "top_k", 0) == 8
++                and getattr(self.router, "scoring_func", None) == "softmax"
++                and getattr(self.router, "eplb_state", None) is None
++            )
++            if _can_sm75_router:
++                self._sm75_router_fused_active = True
++                router_logits = None
++            elif self._fse_fuse_gate:
+                 router_logits = dispatch_unquantized_gemm()(
+                     self, hidden_states, self._combined_gate_weight, None
+                 )
+--- a/vllm/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py
++++ b/vllm/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py
+@@ -8,8 +8,14 @@
+ from collections.abc import Callable
+ from typing import Literal
+
++
+ import torch
+ from einops import rearrange
++
++try:
++    import _qwen4_sm75_decode as _sm75_gdn_ext
++except ImportError:
++    _sm75_gdn_ext = None
+ from torch import nn
+ from transformers import Qwen3NextConfig
+
+@@ -1721,6 +1727,95 @@
+             device=hidden_states.device,
+         )
+
++        # Wave 5 SM75 3-in-1 GDN Decode/Verify fused kernel (conv1d + GDN + RMSNormGated).
++        # Strictly bypassed during prefill (num_prefills > 0) to protect flashqla_legacy.
++        if (
++            _sm75_gdn_ext is not None
++            and os.getenv("SM75_GDN_DECODE_FUSE", "0") == "1"
++            and not self.gqa_interleaved_layout
++            and hidden_states.dtype == torch.float16
++            and self.head_k_dim == 128
++            and self.head_v_dim == 128
++            and self.activation == "silu"
++            and self.conv1d.weight.size(2) == 4
++            and self.norm.norm_before_gate
++            and self.norm.activation in ("silu", "sigmoid")
++            and self.A_log.dtype == torch.float32
++            and self.dt_bias.dtype in (torch.float32, torch.float16)
++        ):
++            _fwd_ctx = get_forward_context()
++            _am_raw = _fwd_ctx.attn_metadata
++            _am = _am_raw.get(self.prefix) if isinstance(_am_raw, dict) else None
++            if (
++                isinstance(_am, GDNAttentionMetadata)
++                and _am.num_prefills == 0
++                and _am.num_actual_tokens > 0
++            ):
++                _is_pure_spec = (
++                    _am.spec_sequence_masks is not None
++                    and _am.num_decodes == 0
++                    and _am.num_spec_decodes > 0
++                    and _am.spec_state_indices_tensor is not None
++                    and _am.spec_query_start_loc is not None
++                    and _am.spec_state_indices_tensor.size(-1) <= 16
++                )
++                _is_pure_decode = (
++                    _am.spec_sequence_masks is None
++                    and _am.num_decodes > 0
++                    and _am.non_spec_state_indices_tensor is not None
++                    and _am.non_spec_query_start_loc is not None
++                )
++                if _is_pure_spec or _is_pure_decode:
++                    _nat = _am.num_actual_tokens
++                    _kv = self.kv_cache
++                    _conv_st = (
++                        _kv[0] if is_conv_state_dim_first() else _kv[0].transpose(-1, -2)
++                    )
++                    _ssm_st = _kv[1]
++                    _conv_w = self.conv1d.weight.view(
++                        self.conv1d.weight.size(0), self.conv1d.weight.size(2)
++                    )
++                    _local_hk = self.num_k_heads // self.tp_size
++                    _local_hv = self.num_v_heads // self.tp_size
++                    if _is_pure_spec:
++                        _cu = _am.spec_query_start_loc[: _am.num_spec_decodes + 1]
++                        _sidx = _am.spec_state_indices_tensor
++                        _cidx = _sidx[: _am.num_spec_decodes]
++                        _nacc = _am.num_accepted_tokens
++                        _max_q = int(_sidx.size(-1))
++                    else:
++                        _cu = _am.non_spec_query_start_loc[: _am.num_decodes + 1]
++                        _sidx = _am.non_spec_state_indices_tensor[: _am.num_decodes]
++                        _cidx = _sidx
++                        _nacc = None
++                        _max_q = 1
++                    _sm75_gdn_ext.sm75_gdn_verify(
++                        mixed_qkv[:_nat],
++                        a[:_nat],
++                        b[:_nat],
++                        self.A_log,
++                        self.dt_bias,
++                        _ssm_st,
++                        core_attn_out[:_nat],
++                        _cu,
++                        _sidx,
++                        _nacc,
++                        _local_hk,
++                        _local_hv,
++                        self.head_k_dim**-0.5,
++                        _max_q,
++                        _conv_st,
++                        _conv_w,
++                        self.conv1d.bias,
++                        _cidx,
++                        z[:_nat],
++                        self.norm.weight,
++                        float(self.norm.eps),
++                        self.norm.activation == "sigmoid",
++                    )
++                    output, _ = self.out_proj(core_attn_out.flatten(-2))
++                    return output
++
+         # b/a may stay strided chunk views of ba: the packed decode, prefill
+         # (fused_post_conv_prep) and ROCm fallback kernels consume row strides
+         # directly, and fused_sigmoid_gating_delta_rule_update contiguous()
+--- a/vllm/model_executor/layers/quantization/compressed_tensors/schemes/compressed_tensors_w8a16_fp8.py
++++ b/vllm/model_executor/layers/quantization/compressed_tensors/schemes/compressed_tensors_w8a16_fp8.py
+@@ -138,6 +138,27 @@
+                 ]
+                 self.linear_kernel.config.weight_quant_key = self.weight_quant_key
+
++            # Wave 5 SM75 HC-Up fused FP8-W8A16: keep raw row-major FP8 weight &
++            # per-channel FP32 scale directly with zero Marlin repack / zero extra VRAM.
++            if (
++                getattr(layer, "_sm75_hc_up_raw_fp8", False)
++                and layer.weight.dtype == torch.float8_e4m3fn
++                and hasattr(layer, "weight_scale")
++            ):
++                layer._sm75_w_up_fp8_u8 = (
++                    layer.weight.data.view(torch.uint8).contiguous()
++                )
++                layer._sm75_w_up_scale_f32 = (
++                    layer.weight_scale.data.to(torch.float32).reshape(-1).contiguous()
++                )
++                layer._sm75_hc_up_bypass_marlin = True
++                replace_parameter(
++                    layer,
++                    "weight",
++                    torch.empty(0, device=layer.weight.device, dtype=torch.uint8),
++                )
++                return
++
+             # Canonicalize to (K, N) for the kernel.
+             replace_parameter(layer, "weight", layer.weight.t())
+             # The param keeps its checkpoint dims; layout-aware kernels read this.
+@@ -151,4 +172,10 @@
+         x: torch.Tensor,
+         bias: torch.Tensor | None = None,
+     ) -> torch.Tensor:
++        if getattr(layer, "_sm75_hc_up_bypass_marlin", False):
++            w_fp16 = (
++                layer._sm75_w_up_fp8_u8.view(torch.float8_e4m3fn).to(x.dtype)
++                * layer._sm75_w_up_scale_f32.to(x.dtype).unsqueeze(-1)
++            )
++            return torch.nn.functional.linear(x, w_fp16, bias)
+         return self.linear_kernel.apply_weights(layer, x, bias)
+--- a/vllm/model_executor/model_loader/weight_utils.py
++++ b/vllm/model_executor/model_loader/weight_utils.py
+@@ -1146,6 +1146,8 @@
+     if shuffle_safetensors_files:
+         sorted_files = _shuffle_files(sorted_files)
+
++    host_ple = os.environ.get("VLLM_QWEN4_PLE_NF4_WARMUP") == "host"
++    previous_shard = None
+     leftover_state_dict: dict[str, torch.Tensor] = {}
+     for st_file in tqdm(
+         sorted_files,
+@@ -1196,6 +1198,16 @@
+                         continue
+                     param = f.get_tensor(name)
+                     yield name, param
++            if host_ple:
++                # The last yielded tensor may still hold its mapping. Advise
++                # one shard behind, leaving active mappings to the kernel.
++                if previous_shard is not None:
++                    with suppress(OSError), open(previous_shard, "rb") as shard:
++                        os.posix_fadvise(shard.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
++                previous_shard = (
++                    None if os.path.basename(st_file).startswith("model-fp8-ple-")
++                    else st_file
++                )
+
+
+ def multi_thread_safetensors_weights_iterator(
+--- a/vllm/model_executor/models/config.py
++++ b/vllm/model_executor/models/config.py
+@@ -1623,10 +1623,27 @@
+             "ngram",
+             "ngram_gpu",
+         }:
+-            raise NotImplementedError(
+-                "Qwen4Exp speculative decoding supports only its native MTP "
+-                "checkpoint and linear n-gram proposers"
+-            )
++            # v35 uses a local W4A16 checkpoint and the attention-mix DFlash2.
++            draft = spec_config.draft_model_config
++            if not (
++                current_platform.is_cuda()
++                and current_platform.is_device_capability(75)
++                and vllm_config.model_config.architecture == "Qwen4MoeForConditionalGeneration"
++                and vllm_config.model_config.quantization == "compressed-tensors"
++                and parallel_config.pipeline_parallel_size == 1
++                and parallel_config.tensor_parallel_size == 2
++                and not parallel_config.use_sequence_parallel_moe
++                and text_config.hc_count == 4
++                and text_config.hidden_size == 2048
++                and text_config.hc_lowrank == 256
++                and spec_config.method == "dflash"
++                and draft is not None
++                and draft.architectures == ["DFlash2DraftModel"]
++                and spec_config.num_speculative_tokens == 7
++            ):
++                raise NotImplementedError(
++                    "Qwen4Exp supports native MTP, n-gram or SM75 TP2 v35 DFlash2"
++                )
+
+
+ class ColQwen3_5Config(Qwen3_5ForConditionalGenerationConfig):
+@@ -1942,6 +1959,7 @@
+     "Qwen4ExpForConditionalGeneration": Qwen4ExpForConditionalGenerationConfig,
+     "Qwen4ExpMTP": Qwen4ExpForConditionalGenerationConfig,
+     "ShieldGemma2ForImageClassification": (ShieldGemma2ForImageClassificationConfig),
++    "Qwen4MoeForConditionalGeneration": Qwen4ExpForConditionalGenerationConfig,
+     "UnlimitedOCRForCausalLM": UnlimitedOCRForCausalLMConfig,
+     "VoyageQwen3BidirectionalEmbedModel": VoyageQwen3BidirectionalEmbedModelConfig,
+     "XLMRobertaModel": JinaRobertaModelConfig,
+--- a/vllm/model_executor/models/qwen3_moe.py
++++ b/vllm/model_executor/models/qwen3_moe.py
+@@ -27,8 +27,14 @@
+ from itertools import islice
+ from typing import Any
+
++import os
++
+ import torch
+ import torch.nn.functional as F
++try:
++    import _qwen4_sm75_decode as _sm75_sg_ext
++except ImportError:
++    _sm75_sg_ext = None
+ from torch import nn
+
+ from vllm.compilation.decorators import support_torch_compile
+@@ -132,7 +138,25 @@
+         out, _ = self.down_proj(out)
+
+         if self.expert_gate is not None:
+-            out = F.sigmoid(self.expert_gate(x)[0]) * out
++            if (
++                _sm75_sg_ext is not None
++                and os.getenv("SM75_MOE_ROUTER_FUSE", "0") == "1"
++                and x.dtype == torch.float16
++                and out.dtype == torch.float16
++                and 1 <= x.shape[0] <= 16
++                and x.stride(-1) == 1
++                and out.stride(-1) == 1
++                and hasattr(self.expert_gate, "weight")
++                and self.expert_gate.weight.dtype == torch.float16
++                and self.expert_gate.weight.shape == (1, x.shape[1])
++                and (x.shape[1] % 8) == 0
++            ):
++                _sm75_sg_ext.sm75_shared_expert_gate_mul(
++                    x, self.expert_gate.weight, out
++                )
++            else:
++                out = F.sigmoid(self.expert_gate(x)[0]) * out
++
+
+         return out
+
+--- a/vllm/model_executor/models/registry.py
++++ b/vllm/model_executor/models/registry.py
+@@ -646,6 +646,10 @@
+         "vllm.models.qwen4_exp",
+         "Qwen4ExpForConditionalGeneration",
+     ),
++    "Qwen4MoeForConditionalGeneration": (
++        "vllm.models.qwen4_exp",
++        "Qwen4ExpForConditionalGeneration",
++    ),
+     "RForConditionalGeneration": ("rvl", "RForConditionalGeneration"),
+     "SkyworkR1VChatModel": ("skyworkr1v", "SkyworkR1VChatModel"),
+     "SmolVLMForConditionalGeneration": ("smolvlm", "SmolVLMForConditionalGeneration"),
+--- a/vllm/models/qwen4_exp/nvidia/hyperconnection.py
++++ b/vllm/models/qwen4_exp/nvidia/hyperconnection.py
+@@ -22,9 +22,30 @@
+     )
+ """
+
++import os
++
+ import torch
+ from torch import nn
+
++try:
++    import _qwen4_sm75_decode as _sm75_decode_ext
++except ImportError:
++    _sm75_decode_ext = None
++
++try:
++    import _qwen4_sm75_hc_prefill as _sm75_hc_prefill
++except ImportError:
++    _sm75_hc_prefill = None
++
++
++def _sm75_hc_fuse_enabled() -> bool:
++    return (
++        _sm75_decode_ext is not None
++        and os.getenv("SM75_HC_FUSE", "0") == "1"
++        and current_platform.is_cuda()
++        and current_platform.get_device_capability() == (7, 5)
++    )
++
+ import vllm.envs as envs
+ from vllm.model_executor.layers.linear import (
+     MergedColumnParallelLinear,
+@@ -137,12 +158,16 @@
+                 prefix=maybe_prefix(prefix, "input_mix_weight_down"),
+                 return_bias=False,
+             )
++        from vllm.config import get_current_vllm_config_or_none
++
++        _vllm_cfg = get_current_vllm_config_or_none()
++        _hc_quant_cfg = _vllm_cfg.quant_config if _vllm_cfg is not None else None
+         self.input_mix_weight_up = ReplicatedLinear(
+             self.hc_lowrank,
+             self.hyper_hidden_size,
+             bias=False,
+             params_dtype=config.params_dtype,
+-            quant_config=None,
++            quant_config=_hc_quant_cfg,
+             prefix=maybe_prefix(prefix, "input_mix_weight_up"),
+             return_bias=False,
+         )
+@@ -173,6 +198,16 @@
+                 # Processed-weight loading builds the model on meta.
+                 torch.accelerator.current_device_index(),
+             )
++        self._use_sm75_hc_fuse = (
++            _sm75_hc_fuse_enabled()
++            and not envs.VLLM_BATCH_INVARIANT
++            and self.hc_count == 4
++            and self.hidden_size == 2048
++            and self.hc_lowrank <= 256
++            and self.hc_lowrank % 32 == 0
++        )
++        if self._use_sm75_hc_fuse:
++            self.input_mix_weight_up._sm75_hc_up_raw_fp8 = True
+
+     def _down_and_inject(
+         self, xn: torch.Tensor
+@@ -209,7 +244,7 @@
+     def _up_gate_mix(self, lowrank: torch.Tensor, xn: torch.Tensor) -> torch.Tensor:
+         """Up projection, sigmoid gate and gated mean over the HC streams."""
+         num_tokens = xn.shape[0]
+-        w_up = self.input_mix_weight_up.weight
++        w_up = getattr(self.input_mix_weight_up, "weight", None)
+         # LoRA wraps the module after __init__; its delta must not be skipped.
+         lora = not isinstance(self.input_mix_weight_up, ReplicatedLinear)
+         sm100 = current_platform.is_device_capability_family(100)
+@@ -231,12 +266,106 @@
+             if self._use_hc_up_gate_mix_triton and num_tokens >= 512:
+                 return hc_up_gate_mix_triton(lowrank, xn, w_up)
+
++        up = self.input_mix_weight_up
++        if (
++            self._use_sm75_hc_fuse
++            and _sm75_hc_prefill is not None
++            and xn.shape[0] in (4032, 2016)
++            and self.hc_lowrank == 256
++            and type(up) is ReplicatedLinear  # Keep LoRA and other wrappers intact.
++            and getattr(up, "_sm75_hc_up_bypass_marlin", False)
++            and not torch.compiler.is_compiling()
++            and not torch.backends.cuda.matmul.allow_fp16_accumulation
++        ):
++            raw = up._sm75_w_up_fp8_u8
++            scale = up._sm75_w_up_scale_f32
++            if (
++                raw.shape == (8192, 256)
++                and raw.dtype == torch.uint8
++                and raw.is_contiguous()
++                and scale.shape == (8192,)
++                and scale.dtype == torch.float32
++                and xn.is_cuda
++                and xn.device == lowrank.device == raw.device == scale.device
++                and xn.shape == (xn.shape[0], 8192)
++                and lowrank.shape == (xn.shape[0], 256)
++                and lowrank.dtype == xn.dtype == torch.float16
++                and lowrank.is_contiguous() and xn.is_contiguous()
++                and lowrank.data_ptr() % 16 == xn.data_ptr() % 16 == 0
++            ):
++                # Match Wave 7 FP16 unpack, then group the four gates of each
++                # 16-feature tile. Decode keeps the original row-major FP8.
++                w = raw.view(torch.float8_e4m3fn).half() * scale.half()[:, None]
++                packed = (
++                    w.view(4, 128, 4, 2, 2, 256)
++                    .permute(1, 0, 3, 2, 4, 5)
++                    .contiguous()
++                    .view(8192, 256)
++                )
++                return _sm75_hc_prefill.up_gate_mix(lowrank, xn, packed)
+         gate = self.input_mix_weight_up(lowrank)  # [M, D]
+         return hc_gate_mix(xn, gate, self.hc_count)
+
++    def _sm75_can_run_fused(self, hidden_states: torch.Tensor) -> bool:
++        return (
++            self._use_sm75_hc_fuse
++            and hidden_states.dtype == torch.float16
++            and 1 <= hidden_states.shape[0] <= 16
++            and isinstance(self.input_mix_weight_up, ReplicatedLinear)
++            and (
++                getattr(self.input_mix_weight_up, "_sm75_hc_up_bypass_marlin", False)
++                or (
++                    hasattr(self.input_mix_weight_up, "weight")
++                    and self.input_mix_weight_up.weight.dtype == torch.float16
++                )
++            )
++        )
++
++    def _sm75_fused_down_up(
++        self, xn: torch.Tensor
++    ) -> tuple[torch.Tensor, torch.Tensor | None]:
++        m = xn.shape[0]
++        lowrank = xn.new_empty((m, self.hc_lowrank))
++        if self.use_combine:
++            injection = xn.new_empty((m, self.hc_count))
++            w_down = self.input_mix_weight_down_block_inject.weight
++        else:
++            injection = None
++            w_down = self.input_mix_weight_down.weight
++        _sm75_decode_ext.sm75_hc_down_silu(xn, w_down, lowrank, injection)
++        block_input = xn.new_empty((m, self.hidden_size))
++        if getattr(self.input_mix_weight_up, "_sm75_hc_up_bypass_marlin", False):
++            _sm75_decode_ext.sm75_hc_up_gate_mix_fp8(
++                lowrank,
++                xn,
++                self.input_mix_weight_up._sm75_w_up_fp8_u8,
++                self.input_mix_weight_up._sm75_w_up_scale_f32,
++                block_input,
++            )
++        else:
++            _sm75_decode_ext.sm75_hc_up_gate_mix_fp16(
++                lowrank, xn, self.input_mix_weight_up.weight, block_input
++            )
++        return block_input, injection
++
+     def mix(
+         self, hidden_states: torch.Tensor
+     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
++        if self._sm75_can_run_fused(hidden_states):
++            xn = hidden_states.new_empty(hidden_states.shape)
++            _sm75_decode_ext.sm75_hc_combine_norm(
++                hidden_states,
++                None,
++                None,
++                None,
++                self.hc_norm.weight,
++                hidden_states,
++                xn,
++                self.config.rms_norm_eps,
++            )
++            block_input, injection = self._sm75_fused_down_up(xn)
++            return hidden_states, block_input, injection
++
+         xn = grouped_gemma_rmsnorm(
+             hidden_states,
+             self.hc_norm.weight,
+@@ -262,6 +391,22 @@
+         module's input RMSNorm. A missing injection applies the block output
+         to every stream with unit weight.
+         """
++        if self._sm75_can_run_fused(hidden_states):
++            res_out = hidden_states.new_empty(hidden_states.shape)
++            xn = hidden_states.new_empty(hidden_states.shape)
++            _sm75_decode_ext.sm75_hc_combine_norm(
++                hidden_states,
++                prev_block_output,
++                None,
++                prev_injection,
++                self.hc_norm.weight,
++                res_out,
++                xn,
++                self.config.rms_norm_eps,
++            )
++            block_input, injection = self._sm75_fused_down_up(xn)
++            return res_out, block_input, injection
++
+         hidden_states, xn = hc_combine_norm(
+             hidden_states,
+             prev_block_output,
+--- a/vllm/models/qwen4_exp/nvidia/model.py
++++ b/vllm/models/qwen4_exp/nvidia/model.py
+@@ -5,6 +5,8 @@
+ from collections.abc import Iterable
+ from itertools import islice
+
++import os
++
+ import torch
+ from torch import nn
+ from transformers import Qwen4ExpConfig, Qwen4ExpTextConfig
+@@ -12,7 +14,7 @@
+ from vllm import envs
+ from vllm.config import VllmConfig
+ from vllm.config.kernel import NATIVE_MEGA_MOE_BACKENDS
+-from vllm.distributed import get_pp_group
++from vllm.distributed import get_pp_group, tensor_model_parallel_all_reduce
+ from vllm.forward_context import get_forward_context, is_forward_context_available
+ from vllm.model_executor.layers.fusion.mm_input_norm import build_mm_input_norm
+ from vllm.model_executor.layers.logits_processor import LogitsProcessor
+@@ -58,6 +60,7 @@
+     Qwen3VLMultiModalProcessor,
+     Qwen3VLProcessingInfo,
+ )
++from vllm.platforms import current_platform
+ from vllm.model_executor.models.utils import (
+     AutoWeightsLoader,
+     PPMissingLayer,
+@@ -196,6 +199,12 @@
+     return config.indexer_budget + config.indexer_compress_ratio
+
+
++def _split_hc(enabled: bool, full_chunk_only: bool, positions: torch.Tensor) -> bool:
++    # The SM75 DFlash2 route benefits on the full aligned chunk. On the
++    # eight-row verification graph a second collective costs more than it saves.
++    return enabled and (not full_chunk_only or positions.shape[-1] == 4032)
++
++
+ class Qwen4ExpDecoderLayer(nn.Module):
+     def __init__(
+         self,
+@@ -212,6 +221,11 @@
+         self.layer_type = layer_type
+         # MoE SP also enables HC SP, while HC SP can be enabled independently.
+         self.use_hc_sequence_parallel = is_hc_sequence_parallel_enabled(vllm_config)
++        self._hc_sp_full_chunk_only = (
++            self.use_hc_sequence_parallel
++            and vllm_config.speculative_config is not None
++            and vllm_config.speculative_config.method == "dflash"
++        )
+         self.layer_idx = extract_layer_index(prefix)
+         self.use_sequence_parallel = (
+             vllm_config.parallel_config.use_sequence_parallel_moe
+@@ -230,7 +244,10 @@
+                 layer_idx=self.layer_idx,
+                 ple_dense_layer_id=ple_dense_layer_id,
+                 prefix=f"{prefix}.ple",
+-                use_sequence_parallel=self.use_hc_sequence_parallel,
++                # PLE must see full rows even when adjacent batches switch mode.
++                use_sequence_parallel=(
++                    self.use_hc_sequence_parallel and not self._hc_sp_full_chunk_only
++                ),
+             )
+
+         if layer_type == "linear_attention":
+@@ -281,7 +298,11 @@
+         hc_config = HyperConnectionConfig(
+             hc_count=config.hc_count,
+             hidden_size=config.hidden_size,
+-            params_dtype=torch.bfloat16,
++            params_dtype=(
++                vllm_config.model_config.dtype
++                if current_platform.get_device_capability() == (7, 5)
++                else torch.bfloat16
++            ),
+             hc_lowrank=config.hc_lowrank,
+             rms_norm_eps=config.rms_norm_eps,
+             hc_per_branch_norm=True,
+@@ -305,9 +326,13 @@
+         input_ids: torch.Tensor | None,
+         query_start_loc: torch.Tensor | None,
+         ngram_context: torch.Tensor | None,
++        dflash_aux_states: list[torch.Tensor] | None = None,
+     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+         if prev_block_output is None:
+             assert prev_injection is None
++        split = _split_hc(
++            self.use_hc_sequence_parallel, self._hc_sp_full_chunk_only, positions
++        )
+         attn_hc = self.attn_hyper_connection
+         if self.ple is not None:
+             # PLE adds directly to the multi-stream state, so pending HC state
+@@ -320,12 +345,16 @@
+
+             if input_ids is None or query_start_loc is None or ngram_context is None:
+                 raise RuntimeError("PLE inputs were not prepared")
++            if split and self._hc_sp_full_chunk_only:
++                hidden_states = sp_all_gather(hidden_states)[: positions.shape[-1]]
+             hidden_states = self.ple(
+                 hidden_states,
+                 input_ids,
+                 query_start_loc,
+                 ngram_context,
+             )
++            if split and self._hc_sp_full_chunk_only:
++                hidden_states = sp_shard(hidden_states)
+
+         # Fuse a pending combine with this HC module's mix when possible.
+         if prev_block_output is not None:
+@@ -335,9 +364,11 @@
+         else:
+             hidden_states, block_input, injection = attn_hc.mix(hidden_states)
+
+-        if self.use_hc_sequence_parallel:
++        if split:
+             # Positions retain the full token axis for both text and MRoPE inputs.
+             block_input = sp_all_gather(block_input)[: positions.shape[-1]]
++        if dflash_aux_states is not None:
++            dflash_aux_states.append(block_input)
+         if self.layer_type == "linear_attention":
+             attn_out = self.linear_attn(hidden_states=block_input)
+         elif self.layer_type in _QSA_LAYER_TYPES:
+@@ -349,8 +380,12 @@
+             raise ValueError("Invalid layer_type")
+
+         mlp_hc = self.mlp_hyper_connection
+-        if self.use_hc_sequence_parallel:
++        if split:
+             attn_out = sp_reduce_scatter(attn_out)
++        elif self._hc_sp_full_chunk_only:
++            # The row-parallel projections were built without reduction.
++            # Restore the normal TP result on replicated steps.
++            attn_out = tensor_model_parallel_all_reduce(attn_out)
+         hidden_states, block_input, injection = mlp_hc.combine_and_mix(
+             hidden_states, attn_out, injection
+         )
+@@ -358,16 +393,21 @@
+             # MoE consumes local tokens and returns complete local outputs.
+             mlp_out = self.mlp(block_input, already_sequence_parallel=True)
+         else:
+-            if self.use_hc_sequence_parallel:
++            if split:
+                 block_input = sp_all_gather(block_input)[: positions.shape[-1]]
+             mlp_out = self.mlp(block_input)
+-            if self.use_hc_sequence_parallel:
++            if split:
+                 assert isinstance(self.mlp, Qwen4ExpSparseMoeBlock)
+                 reduce_output = self.mlp.experts.moe_config.skip_final_all_reduce
+                 # Only sum partial outputs. Reduced outputs already include all ranks.
+                 mlp_out = (
+                     sp_reduce_scatter(mlp_out) if reduce_output else sp_shard(mlp_out)
+                 )
++            elif (
++                self._hc_sp_full_chunk_only
++                and self.mlp.experts.moe_config.skip_final_all_reduce
++            ):
++                mlp_out = tensor_model_parallel_all_reduce(mlp_out)
+         return hidden_states, mlp_out, injection
+
+
+@@ -433,6 +473,11 @@
+         )
+         # MoE SP also enables HC SP, while HC SP can be enabled independently.
+         self.use_hc_sequence_parallel = is_hc_sequence_parallel_enabled(vllm_config)
++        self._hc_sp_full_chunk_only = (
++            self.use_hc_sequence_parallel
++            and vllm_config.speculative_config is not None
++            and vllm_config.speculative_config.method == "dflash"
++        )
+         self.use_sequence_parallel = (
+             vllm_config.parallel_config.use_sequence_parallel_moe
+         )
+@@ -489,7 +534,11 @@
+             hc_config = HyperConnectionConfig(
+                 hc_count=config.hc_count,
+                 hidden_size=config.hidden_size,
+-                params_dtype=torch.bfloat16,
++                params_dtype=(
++                    vllm_config.model_config.dtype
++                    if current_platform.get_device_capability() == (7, 5)
++                    else torch.bfloat16
++                ),
+                 hc_lowrank=config.hc_lowrank,
+                 rms_norm_eps=config.rms_norm_eps,
+                 hc_per_branch_norm=True,
+@@ -564,6 +613,9 @@
+         ngram_context: torch.Tensor | None = None,
+         deepstack_input_embeds: IntermediateTensors | None = None,
+     ) -> torch.Tensor | IntermediateTensors:
++        split = _split_hc(
++            self.use_hc_sequence_parallel, self._hc_sp_full_chunk_only, positions
++        )
+         if get_pp_group().is_first_rank:
+             if inputs_embeds is not None:
+                 hidden_states = inputs_embeds
+@@ -571,7 +623,7 @@
+                 if input_ids is None:
+                     raise ValueError("input_ids or inputs_embeds is required")
+                 hidden_states = self.embed_input_ids(input_ids)
+-            if self.use_hc_sequence_parallel:
++            if split:
+                 if (
+                     self.use_sequence_parallel
+                     and envs.VLLM_MOE_SKIP_PADDING
+@@ -591,6 +643,9 @@
+             hidden_states = intermediate_tensors["hidden_states"]
+
+         full_num_tokens = positions.shape[-1]
++        dflash_boundaries = getattr(self, "_dflash_aux_boundaries", ())
++        dflash_next_mix = getattr(self, "_dflash_next_mix", False)
++        aux_hidden_states: list[torch.Tensor] = []
+         block_output = None
+         injection = None
+         last_layer = None
+@@ -620,6 +675,11 @@
+                 input_ids=input_ids,
+                 query_start_loc=query_start_loc,
+                 ngram_context=ngram_context,
++                dflash_aux_states=(
++                    aux_hidden_states
++                    if dflash_next_mix and layer_idx in dflash_boundaries
++                    else None
++                ),
+             )
+             if deepstack_input_embeds is not None and layer_idx < len(
+                 deepstack_input_embeds
+@@ -627,7 +687,7 @@
+                 deepstack_embed = deepstack_input_embeds[
+                     f"deepstack_input_embeds_{layer_idx}"
+                 ]
+-                if self.use_hc_sequence_parallel:
++                if split:
+                     deepstack_embed = sp_shard(deepstack_embed)
+                 deepstack_embed = (
+                     deepstack_embed.unsqueeze(-2)
+@@ -647,6 +707,17 @@
+                 injection = None
+                 hidden_states = hidden_states + deepstack_embed
+
++            if not dflash_next_mix and layer_idx + 1 in dflash_boundaries:
++                completed_output = hidden_states
++                if block_output is not None:
++                    completed_output = layer.mlp_hyper_connection.combine(
++                        hidden_states, block_output, injection
++                    )
++                averaged = completed_output.unflatten(
++                    -1, (self.config.hc_count, self.config.hidden_size)
++                ).mean(dim=-2)
++                aux_hidden_states.append(averaged)
++
+         if not get_pp_group().is_last_rank:
+             # PP transports one tensor, not the delayed HC tuple. Materialize
+             # with the HC module that produced the pending injection.
+@@ -663,7 +734,7 @@
+         multi_hidden, sample_hidden_states, _ = final_mixer.combine_and_mix(
+             hidden_states, block_output, injection
+         )
+-        if self.use_hc_sequence_parallel:
++        if split:
+             if self._mtp_hidden_buffer is not None:
+                 # Gather LM-head and MTP states together when both are needed.
+                 hidden_size = self.config.hidden_size
+@@ -687,6 +758,8 @@
+             # this tensor is needed by the final mixer regardless).
+             num_tokens = multi_hidden.shape[0]
+             self._mtp_hidden_buffer[:num_tokens].copy_(multi_hidden)
++        if dflash_boundaries:
++            return sample_hidden_states, aux_hidden_states
+         return sample_hidden_states
+
+     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+@@ -1000,6 +1073,34 @@
+     """Qwen3-VL vision tower backed by the Qwen4Exp language model."""
+
+     requires_raw_input_tokens = True
++    supports_eagle3 = True
++
++    def set_aux_hidden_state_layers(self, layers: tuple[int, ...]) -> None:
++        decoder = self.language_model.model
++        if get_pp_group().world_size != 1:
++            raise ValueError("DFlash2 capture requires PP1")
++        _feat_src = os.getenv("VLLM_DFLASH2_FEATURE_SOURCE", "").strip().lower()
++        if _feat_src == "attn_mix":
++            next_mix = True
++        elif _feat_src == "mean":
++            next_mix = False
++        else:
++            next_mix = (
++                self.model_config.architecture == "Qwen4MoeForConditionalGeneration"
++            )
++        if decoder.use_hc_sequence_parallel:
++            # Only the attention mix is gathered before DFlash2 capture.
++            # Mean features would still contain just the local token shard.
++            spec = self.language_model.vllm_config.speculative_config
++            if not next_mix or spec is None or spec.method != "dflash":
++                raise ValueError("HC SP requires DFlash2 attention mix capture")
++        # RadixArk's Qwen4 draft reads the next layer's attention input mix.
++        # vLLM has already converted the checkpoint ids to those layer indices.
++        expected_layers = (20, 24, 28, 32, 36) if next_mix else (6, 16, 26, 36, 46)
++        if layers != expected_layers:
++            raise ValueError(f"Unexpected DFlash2 layer boundaries: {layers}")
++        decoder._dflash_aux_boundaries = layers
++        decoder._dflash_next_mix = next_mix
+
+     packed_modules_mapping = Qwen3_5ForConditionalGeneration.packed_modules_mapping | {
+         "qkv_proj": Qwen4ExpForCausalLM.packed_modules_mapping["qkv_proj"],
+--- a/vllm/models/qwen4_exp/nvidia/mtp.py
++++ b/vllm/models/qwen4_exp/nvidia/mtp.py
+@@ -262,7 +262,7 @@
+         hc_config = HyperConnectionConfig(
+             hc_count=config.hc_count,
+             hidden_size=config.hidden_size,
+-            params_dtype=torch.bfloat16,
++            params_dtype=vllm_config.model_config.dtype,
+             hc_lowrank=config.hc_lowrank,
+             rms_norm_eps=config.rms_norm_eps,
+             hc_per_branch_norm=True,
+--- a/vllm/models/qwen4_exp/nvidia/ngram_embedding.py
++++ b/vllm/models/qwen4_exp/nvidia/ngram_embedding.py
+@@ -4,8 +4,13 @@
+
+ import mmap
+ import os
++import struct
++import threading
++import warnings
++from concurrent.futures import ThreadPoolExecutor
+ from collections.abc import Iterable
+
++import numpy as np
+ import torch
+ from torch import nn
+ from transformers import Qwen4ExpTextConfig
+@@ -21,6 +26,7 @@
+ from vllm.model_executor.model_loader.reload.types import WeightReloadValidator
+ from vllm.model_executor.models.utils import AutoWeightsLoader
+ from vllm.models.common.ops.sequence_parallel import sp_reduce_scatter, sp_shard
++from vllm.triton_utils import tl, triton
+ from vllm.utils.gpu_sync_debug import gpu_sync_allowed
+ from vllm.utils.math_utils import round_up
+ from vllm.utils.platform_utils import is_uva_available
+@@ -70,6 +76,54 @@
+     return "", 0
+
+
++import _qwen4_sm75_decode as _sm75_ple_ext
++
++_PLE_NF4G32_MAGIC = b"PLE_NF4G32_V1\x00\x00\x00"
++_PLE_NF4G32_HEADER_SIZE = 64
++_PLE_NF4G32_ROW_BYTES = 72
++_PLE_NF4_LEVELS = (
++    -1.0,
++    -0.6961928009986877,
++    -0.5250730514526367,
++    -0.39491748809814453,
++    -0.28444138169288635,
++    -0.18477343022823334,
++    -0.09105003625154495,
++    0.0,
++    0.07958029955625534,
++    0.16093020141124725,
++    0.24611230194568634,
++    0.33791524171829224,
++    0.44070982933044434,
++    0.5626170039176941,
++    0.7229568362236023,
++    1.0,
++)
++
++
++@triton.jit
++def _decode_ple_nf4_g32_kernel(
++    packed_ptr,
++    codebook_ptr,
++    out_ptr,
++    ROW_BYTES: tl.constexpr,
++    DIM: tl.constexpr,
++):
++    row = tl.program_id(0)
++    col = tl.arange(0, DIM)
++    base = packed_ptr + row.to(tl.int64) * ROW_BYTES
++    byte_idx = col >> 1
++    shift = (col & 1) << 2
++    packed_byte = tl.load(base + byte_idx)
++    code = (packed_byte >> shift) & 0x0F
++    val = tl.load(codebook_ptr + code.to(tl.int32))
++    grp = col >> 5
++    lo = tl.load(base + 64 + grp * 2).to(tl.uint16)
++    hi = tl.load(base + 64 + grp * 2 + 1).to(tl.uint16)
++    scale = (lo | (hi << 8)).to(tl.float16, bitcast=True).to(tl.float32)
++    tl.store(out_ptr + row.to(tl.int64) * DIM + col, val * scale)
++
++
+ class Qwen4ExpPLEDiskOffloadEmbedding(Qwen4ExpPLEHostStagedEmbedding):
+     """PLE rows read on the host from the checkpoint shard files.
+
+@@ -90,6 +144,107 @@
+         self._fds: dict[str, int] = {}
+         self._sources: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
+
++
++        self._nf4_mmap_enabled = False
++        path = os.environ.get("VLLM_QWEN4_PLE_NF4_PATH", "").strip()
++        if path and not self._dummy and not self._nvfp4:
++            self._init_nf4_mmap(
++                path, tuple(self._host_ids.shape), args[1], kwargs["params_dtype"],
++                torch.get_default_device(), self._pin_memory,
++            )
++            self._pending_stage_future = None
++            self._stage_executor = ThreadPoolExecutor(max_workers=1)
++            self._read_executor = ThreadPoolExecutor(max_workers=4)
++
++    def _init_nf4_mmap(
++        self,
++        path: str,
++        rows: tuple[int, int],
++        embedding_dim: int,
++        params_dtype: torch.dtype,
++        device: torch.device,
++        pin: bool,
++    ) -> None:
++        with open(path, "rb") as f:
++            hdr = f.read(_PLE_NF4G32_HEADER_SIZE)
++        if len(hdr) != _PLE_NF4G32_HEADER_SIZE:
++            raise ValueError(f"Invalid PLE NF4 file header: {path}")
++        magic, num_rows, dim, group_size, row_bytes, _shard_size, _ = struct.unpack(
++            "<16sQIIIQ20s", hdr
++        )
++        if (
++            magic != _PLE_NF4G32_MAGIC
++            or dim != embedding_dim or dim != 128
++            or group_size != 32
++            or row_bytes != _PLE_NF4G32_ROW_BYTES
++            or num_rows != self.org_vocab_size
++        ):
++            raise ValueError(
++                f"PLE NF4 file {path} mismatch: magic={magic!r} num_rows={num_rows} "
++                f"(expected {self.org_vocab_size}), dim={dim}, g={group_size}, row_bytes={row_bytes}"
++            )
++        mm = np.memmap(
++            path,
++            dtype=np.uint8,
++            mode="r",
++            offset=_PLE_NF4G32_HEADER_SIZE,
++            shape=(num_rows, row_bytes),
++        )
++        try:
++            mm._mmap.madvise(mmap.MADV_RANDOM)
++        except OSError:
++            pass
++        with warnings.catch_warnings():
++            warnings.simplefilter("ignore", UserWarning)
++            table = torch.from_numpy(mm)
++        self._nf4_mmap = mm
++        self._nf4_table = table
++        self._nf4_host = torch.empty(
++            (*rows, row_bytes), dtype=torch.uint8, device="cpu", pin_memory=pin
++        )
++        self._nf4_staging = torch.zeros(
++            (*rows, row_bytes), dtype=torch.uint8, device=device
++        )
++        self._nf4_output = torch.zeros(
++            (*rows, embedding_dim), dtype=params_dtype, device=device
++        )
++        self._nf4_codebook = torch.tensor(
++            _PLE_NF4_LEVELS, dtype=torch.float32, device=device
++        )
++        self._nf4_mmap_enabled = True
++        logger.info(
++            "Enabled shared NF4-g32 mmap PLE table: %s (rows=%d, %.2f GiB)",
++            path,
++            num_rows,
++            os.path.getsize(path) / (1024**3),
++        )
++        # In host mode the watcher loads and locks the table after API startup.
++        if os.environ.get("VLLM_QWEN4_PLE_NF4_WARMUP", "1") not in ("0", "host"):
++            # Only rank 0 warms the shared OS page cache in background to avoid duplicate I/O.
++            try:
++                is_rank0 = (device.index in (None, 0))
++            except Exception:
++                is_rank0 = True
++            if is_rank0:
++                def _warm_page_cache() -> None:
++                    try:
++                        fd = os.open(path, os.O_RDONLY)
++                        try:
++                            os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_WILLNEED)
++                            buf = bytearray(16 * 1024 * 1024)
++                            mv = memoryview(buf)
++                            while os.readv(fd, [mv]) > 0:
++                                pass
++                        finally:
++                            os.close(fd)
++                        logger.info("PLE NF4-g32 page cache warmup complete: %s", path)
++                    except Exception as exc:
++                        logger.warning("PLE NF4-g32 warmup skipped: %s", exc)
++
++                threading.Thread(
++                    target=_warm_page_cache, name="ple-nf4-warmup", daemon=True
++                ).start()
++
+     def allocate_embedding_weight(
+         self,
+         num_embeddings: int,
+@@ -107,6 +262,8 @@
+         name: str,
+     ) -> None:
+         """Keep a checkpoint shard as a zero-copy byte view of its storage."""
++        if self._nf4_mmap_enabled:
++            return
+         if self._bound:
+             raise RuntimeError("PLE disk offload does not support weight reload")
+         dtype = getattr(self, name).dtype
+@@ -122,7 +279,7 @@
+
+     def bind_file_shards(self) -> None:
+         """Record each shard's file and offset and release the loader's views."""
+-        if self._bound or self._dummy:
++        if self._nf4_mmap_enabled or self._bound or self._dummy:
+             self._bound = True
+             return
+         for name, shards in self._shards.items():
+@@ -147,6 +304,101 @@
+         self._shards.clear()
+         self._bound = True
+
++    def copy_ids_to_host(self, ids: torch.Tensor) -> None:
++        if self._nf4_mmap_enabled and self._pending_stage_future is not None:
++            self._pending_stage_future.result()
++            self._pending_stage_future = None
++        super().copy_ids_to_host(ids)
++
++    def _stage_cpu_rows(self, num_tokens: int) -> None:
++        ids = self._host_ids[:num_tokens].flatten()
++        assert self._nf4_table is not None and self._nf4_host is not None
++        out = self._nf4_host[:num_tokens].flatten(0, 1)
++        n = ids.numel()
++        if n <= 512:
++            if (
++                _sm75_ple_ext is not None
++                and os.getenv("SM75_PLE_AUX_STREAM", "0") == "1"
++            ):
++                if os.getenv("SM75_PLE_READAHEAD", "0") == "1":
++                    # The ID copy has completed. Queue the scattered NF4
++                    # reads together before the CPU gather faults on them.
++                    # NumPy maps this file from 0 (the header is sub-page).
++                    mapping = self._nf4_mmap._mmap
++                    rows = self._nf4_table.shape[0]
++                    try:
++                        for row in ids.tolist():
++                            if not 0 <= row < rows:  # gather zero-fills these
++                                continue
++                            offset = (
++                                _PLE_NF4G32_HEADER_SIZE + row * _PLE_NF4G32_ROW_BYTES
++                            )
++                            start = offset - offset % mmap.PAGESIZE
++                            # Include the next page when a row straddles it.
++                            mapping.madvise(
++                                mmap.MADV_WILLNEED,
++                                start,
++                                offset - start + _PLE_NF4G32_ROW_BYTES,
++                            )
++                    except OSError:
++                        # Hints are optional. The original gather is authoritative.
++                        pass
++                _sm75_ple_ext.sm75_ple_cpu_gather_u8(self._nf4_table, ids, out)
++            else:
++                torch.index_select(self._nf4_table, 0, ids, out=out)
++        else:
++            workers = min(4, (n + 511) // 512)
++            chunk = (n + workers - 1) // workers
++            futs = [
++                self._read_executor.submit(
++                    torch.index_select,
++                    self._nf4_table,
++                    0,
++                    ids[lo : min(lo + chunk, n)],
++                    out=out[lo : min(lo + chunk, n)],
++                )
++                for lo in range(0, n, chunk)
++            ]
++            for fut in futs:
++                fut.result()
++
++    def stage_rows(self, num_tokens: int) -> None:
++        if not self._nf4_mmap_enabled:
++            return super().stage_rows(num_tokens)
++        if num_tokens > 32 and not torch.cuda.is_current_stream_capturing():
++            self._pending_stage_future = self._stage_executor.submit(
++                self._stage_cpu_rows, num_tokens
++            )
++            return
++        self._stage_cpu_rows(num_tokens)
++        self._copy(self._nf4_staging[:num_tokens], self._nf4_host[:num_tokens])
++
++    def staged_rows(self, num_tokens: int) -> torch.Tensor:
++        if not self._nf4_mmap_enabled:
++            return super().staged_rows(num_tokens)
++        if self._pending_stage_future is not None:
++            self._pending_stage_future.result()
++            self._pending_stage_future = None
++            self._copy(self._nf4_staging[:num_tokens], self._nf4_host[:num_tokens])
++        assert (
++            self._nf4_staging is not None
++            and self._nf4_output is not None
++            and self._nf4_codebook is not None
++        )
++        packed = self._nf4_staging[:num_tokens]
++        out = self._nf4_output[:num_tokens]
++        num_rows = packed.shape[0] * packed.shape[1]
++        if num_rows > 0:
++            _decode_ple_nf4_g32_kernel[(num_rows,)](
++                packed.view(num_rows, _PLE_NF4G32_ROW_BYTES),
++                self._nf4_codebook,
++                out.view(num_rows, 128),
++                ROW_BYTES=_PLE_NF4G32_ROW_BYTES,
++                DIM=128,
++                num_warps=4,
++            )
++        return out.flatten(-2)
++
+     def _gather_host_rows(self, ids: torch.Tensor) -> None:
+         num_tokens = ids.shape[0]
+         if not self._fds:
+@@ -780,6 +1032,32 @@
+     GPU, so the host read has to wait for them.
+     """
+     num_tokens = input_ids.shape[0]
++    _use_aux = (
++        os.getenv("SM75_PLE_AUX_STREAM", "0") == "1"
++        and input_ids.device.type == "cuda"
++        and not torch.cuda.is_current_stream_capturing()
++    )
++    if _use_aux:
++        _main_stream = torch.cuda.current_stream(input_ids.device)
++        for module, embedding in modules:
++            if not hasattr(embedding, "_sm75_aux_stream"):
++                embedding._sm75_aux_stream = torch.cuda.Stream(device=input_ids.device)
++                embedding._sm75_ids_ev = torch.cuda.Event()
++                embedding._sm75_h2d_ev = torch.cuda.Event()
++            ids = module.compute_ngram_ids(input_ids, query_start_loc, ngram_context)
++            embedding._sm75_ids_ev.record(_main_stream)
++            with torch.cuda.stream(embedding._sm75_aux_stream):
++                embedding._sm75_aux_stream.wait_event(embedding._sm75_ids_ev)
++                embedding.copy_ids_to_host(ids)
++        with gpu_sync_allowed():
++            for _, embedding in modules:
++                embedding._sm75_aux_stream.synchronize()
++        for _, embedding in modules:
++            with torch.cuda.stream(embedding._sm75_aux_stream):
++                embedding.stage_rows(num_tokens)
++                embedding._sm75_h2d_ev.record(embedding._sm75_aux_stream)
++            _main_stream.wait_event(embedding._sm75_h2d_ev)
++        return
+     for module, embedding in modules:
+         ids = module.compute_ngram_ids(input_ids, query_start_loc, ngram_context)
+         embedding.copy_ids_to_host(ids)
+--- a/vllm/parser/engine/registered_adapters.py
++++ b/vllm/parser/engine/registered_adapters.py
+@@ -27,6 +27,7 @@
+ from vllm.parser.nemotron_v3 import NemotronV3Parser
+ from vllm.parser.plamo3 import Plamo3Parser
+ from vllm.parser.qwen3 import Qwen3Parser
++from vllm.parser.qwen4 import Qwen4Parser
+ from vllm.parser.ripple import RippleParser
+ from vllm.parser.seed_oss import SeedOssParser
+ from vllm.parser.step3p5 import Step3p5Parser
+@@ -93,6 +94,11 @@
+ ) = make_adapters(Qwen3Parser)
+
+ (
++    Qwen4ParserReasoningAdapter,
++    Qwen4ParserToolAdapter,
++) = make_adapters(Qwen4Parser)
++
++(
+     ZayaParserReasoningAdapter,
+     ZayaParserToolAdapter,
+ ) = make_adapters(ZayaParser)
+--- /dev/null
++++ b/vllm/parser/qwen4.py
+@@ -0,0 +1,70 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""Qwen4 parser: the Qwen3 grammar with Qwen4's protocol rules.
++
++- Qwen4's native encoder also disables thinking through `thinking=False` and
++  `reasoning_effort="off"`, which the Qwen3 parser (keyed on `enable_thinking`)
++  would miss and then misread the whole answer as reasoning.
++- Like the checkpoint's `parse_assistant_response_ids`, a tool call opens only
++  on the `<tool_call>` control token, so ordinary text spelling a call (e.g.
++  echoed user content) stays content.
++"""
++
++import dataclasses
++import functools
++from typing import TYPE_CHECKING
++
++from vllm.parser.engine.parser_engine_config import ParserEngineConfig, ParserState
++from vllm.parser.qwen3 import Qwen3Parser, qwen3_config
++
++if TYPE_CHECKING:
++    from vllm.entrypoints.openai.chat_completion.protocol import (
++        ChatCompletionRequest,
++    )
++    from vllm.entrypoints.openai.responses.protocol import ResponsesRequest
++    from vllm.tokenizers import TokenizerLike
++    from vllm.tool_parsers.abstract_tool_parser import Tool
++
++
++@functools.cache
++def qwen4_config(thinking: bool) -> ParserEngineConfig:
++    config = qwen3_config(
++        thinking,
++        name=Qwen4Parser.CONFIG_NAME,
++        turn_boundary_tokens=Qwen4Parser.TURN_BOUNDARIES,
++    )
++    # Drop Qwen3's bare `<function=` fallback outside a `<tool_call>` block.
++    transitions = dict(config.transitions)
++    del transitions[(ParserState.CONTENT, "FUNC_PREFIX")]
++    return dataclasses.replace(config, transitions=transitions)
++
++
++class Qwen4Parser(Qwen3Parser):
++    CONFIG_NAME = "qwen4"
++
++    def __init__(
++        self,
++        tokenizer: "TokenizerLike",
++        tools: "list[Tool] | None" = None,
++        **kwargs,
++    ) -> None:
++        chat_kwargs = dict(kwargs.get("chat_template_kwargs") or {})
++        # Same precedence as `Qwen4Renderer`: `thinking` overrides `enable_thinking`.
++        toggle = chat_kwargs.get("thinking", chat_kwargs.get("enable_thinking"))
++        effort = chat_kwargs.get("reasoning_effort")
++        thinking = toggle is not False and effort not in ("off", "none")
++        chat_kwargs["enable_thinking"] = thinking
++        kwargs["chat_template_kwargs"] = chat_kwargs
++        kwargs.setdefault("parser_engine_config", qwen4_config(thinking))
++        super().__init__(tokenizer, tools, **kwargs)
++
++    def adjust_request(
++        self, request: "ChatCompletionRequest | ResponsesRequest"
++    ) -> "ChatCompletionRequest | ResponsesRequest":
++        request = super().adjust_request(request)
++        # Qwen4's tokenizer is a slow (tiktoken) one, whose detokenizer by default
++        # joins special tokens to their neighbors with a space: `</think>391`
++        # would surface as content " 391". Keep an explicit caller choice.
++        if "spaces_between_special_tokens" not in request.model_fields_set:
++            request.spaces_between_special_tokens = False
++        return request
+--- a/vllm/reasoning/__init__.py
++++ b/vllm/reasoning/__init__.py
+@@ -169,6 +169,10 @@
+         "qwen3_engine_reasoning_parser",
+         "Qwen3ParserReasoningAdapter",
+     ),
++    "qwen4": (
++        "qwen4_engine_reasoning_parser",
++        "Qwen4ParserReasoningAdapter",
++    ),
+     "ripple": (
+         "ripple_engine_reasoning_parser",
+         "RippleParserReasoningAdapter",
+--- /dev/null
++++ b/vllm/reasoning/qwen4_engine_reasoning_parser.py
+@@ -0,0 +1,6 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++
++from vllm.parser.engine.registered_adapters import Qwen4ParserReasoningAdapter
++
++__all__ = ["Qwen4ParserReasoningAdapter"]
+--- a/vllm/renderers/chat_utils/chat_message.py
++++ b/vllm/renderers/chat_utils/chat_message.py
+@@ -613,6 +613,8 @@
+     content_format: ChatTemplateContentFormat,
+     interleave_strings: bool,
+     mm_processor_kwargs: dict[str, Any] | None = None,
++    *,
++    normalize_for_jinja: bool = True,
+ ) -> list[ConversationMessage]:
+     role = message["role"]
+     content = message.get("content")
+@@ -681,7 +683,7 @@
+             # However, tool_reference items must be preserved as structured
+             # dicts for the chat template to expand them.
+             msg_content = result_msg.get("content")
+-            if isinstance(msg_content, list):
++            if normalize_for_jinja and isinstance(msg_content, list):
+                 has_non_text = any(
+                     isinstance(item, dict) and item.get("type") != "text"
+                     for item in msg_content
+@@ -789,6 +791,8 @@
+     content_format: ChatTemplateContentFormat,
+     media_io_kwargs: dict[str, dict[str, Any]] | None = None,
+     mm_processor_kwargs: dict[str, Any] | None = None,
++    *,
++    normalize_for_jinja: bool = True,
+ ) -> tuple[
+     list[ConversationMessage],
+     MultiModalDataDict | None,
+@@ -811,6 +815,7 @@
+                 and model_config.multimodal_config.interleave_mm_strings
+             ),
+             mm_processor_kwargs=mm_processor_kwargs,
++            normalize_for_jinja=normalize_for_jinja,
+         )
+
+         conversation.extend(sub_messages)
+@@ -828,6 +833,8 @@
+     content_format: ChatTemplateContentFormat,
+     media_io_kwargs: dict[str, dict[str, Any]] | None = None,
+     mm_processor_kwargs: dict[str, Any] | None = None,
++    *,
++    normalize_for_jinja: bool = True,
+ ) -> tuple[
+     list[ConversationMessage],
+     MultiModalDataDict | None,
+@@ -850,6 +857,7 @@
+                 and model_config.multimodal_config.interleave_mm_strings
+             ),
+             mm_processor_kwargs=mm_processor_kwargs,
++            normalize_for_jinja=normalize_for_jinja,
+         )
+
+         conversation.extend(sub_messages)
+--- /dev/null
++++ b/vllm/renderers/qwen4.py
+@@ -0,0 +1,166 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++from typing import cast
++
++from transformers import PreTrainedTokenizerBase
++
++from vllm.config import VllmConfig
++from vllm.exceptions import VLLMValidationError
++from vllm.renderers.chat_utils import (
++    ChatCompletionMessageParam,
++    ConversationMessage,
++    parse_chat_messages,
++    parse_chat_messages_async,
++)
++from vllm.tokenizers.hf import HfTokenizer, ThreadSafeHFTokenizerMixin
++from vllm.utils.async_utils import make_async
++from vllm.utils.func_utils import supports_kw
++
++from .base import BaseRenderer
++from .inputs import DictPrompt
++from .inputs.preprocess import parse_dec_only_prompt
++from .params import ChatParams
++
++
++def _reorder_tool_results(
++    messages: list[ChatCompletionMessageParam],
++) -> list[ChatCompletionMessageParam]:
++    """Match Qwen4's rendering order before collecting multimodal payloads."""
++    normalized: list[ChatCompletionMessageParam] = []
++    id_index: dict[str, int] = {}
++    i = 0
++    while i < len(messages):
++        message = messages[i]
++        role = message.get("role")
++        if role == "assistant":
++            id_index = {}
++            tool_calls = message.get("tool_calls")
++            if isinstance(tool_calls, list):
++                for position, tool_call in enumerate(tool_calls):
++                    if not isinstance(tool_call, dict):
++                        continue
++                    call_id = tool_call.get("id")
++                    if call_id is not None:
++                        id_index.setdefault(str(call_id), position)
++        if role != "tool":
++            normalized.append(message)
++            i += 1
++            continue
++
++        run: list[tuple[int, ChatCompletionMessageParam]] = []
++        unresolved = False
++        while i < len(messages) and messages[i].get("role") == "tool":
++            tool_message = messages[i]
++            call_id = tool_message.get("tool_call_id", tool_message.get("id"))
++            position = id_index.get(str(call_id), -1) if call_id is not None else -1
++            unresolved |= position < 0
++            run.append((position, tool_message))
++            i += 1
++        if not unresolved:
++            run.sort(key=lambda item: item[0])
++        normalized.extend(item[1] for item in run)
++    return normalized
++
++
++class Qwen4Renderer(BaseRenderer[HfTokenizer]):
++    """Render prompts with the checkpoint's native Qwen4 chat encoder."""
++
++    def __init__(self, config: VllmConfig, tokenizer: HfTokenizer | None) -> None:
++        super().__init__(config, tokenizer)
++        self._apply_chat_template_async = make_async(
++            self._apply_chat_template, executor=self._executor
++        )
++
++    def _apply_chat_template(
++        self,
++        conversation: list[ConversationMessage],
++        params: ChatParams,
++    ) -> list[int]:
++        tokenizer = self.get_tokenizer()
++        tokenizer_cls: type[PreTrainedTokenizerBase] = type(tokenizer)
++        if issubclass(tokenizer_cls, ThreadSafeHFTokenizerMixin):
++            tokenizer_cls = cast(
++                type[PreTrainedTokenizerBase], tokenizer_cls.__bases__[0]
++            )
++        if (
++            tokenizer_cls.apply_chat_template
++            is PreTrainedTokenizerBase.apply_chat_template
++        ):
++            raise VLLMValidationError(
++                "The qwen4 tokenizer mode requires native chat encoding.",
++                parameter="tokenizer_mode",
++            )
++
++        kwargs = params.get_apply_chat_template_kwargs()
++        if kwargs.pop("chat_template", None) is not None:
++            raise VLLMValidationError(
++                "Qwen4 native chat encoding does not accept a Jinja chat template.",
++                parameter="chat_template",
++            )
++        if kwargs.pop("continue_final_message", False):
++            raise VLLMValidationError(
++                "Qwen4 native chat encoding does not support continuing "
++                "a final message.",
++                parameter="continue_final_message",
++            )
++        if "thinking" in kwargs:
++            kwargs["enable_thinking"] = kwargs.pop("thinking")
++        if kwargs.get("reasoning_effort") == "none":
++            kwargs["reasoning_effort"] = "off"
++        tools = kwargs.pop("tools", None)
++        kwargs = {
++            key: value
++            for key, value in kwargs.items()
++            if supports_kw(
++                tokenizer_cls.apply_chat_template, key, allow_var_kwargs=False
++            )
++        }
++        kwargs["tokenize"] = True
++        return tokenizer.apply_chat_template(conversation, tools=tools, **kwargs)
++
++    def render_messages(
++        self,
++        messages: list[ChatCompletionMessageParam],
++        params: ChatParams,
++    ) -> tuple[list[ConversationMessage], DictPrompt]:
++        messages = _reorder_tool_results(messages)
++        conversation, mm_data, mm_uuids = parse_chat_messages(
++            messages,
++            self.model_config,
++            content_format="openai",
++            media_io_kwargs=params.media_io_kwargs,
++            mm_processor_kwargs=params.mm_processor_kwargs,
++            # The native encoder tokenizes each tool-result part separately;
++            # Jinja-oriented joining changes its token IDs.
++            normalize_for_jinja=False,
++        )
++        prompt = parse_dec_only_prompt(self._apply_chat_template(conversation, params))
++        if mm_data is not None:
++            prompt["multi_modal_data"] = mm_data
++        if mm_uuids is not None:
++            prompt["multi_modal_uuids"] = mm_uuids
++        return conversation, prompt
++
++    async def render_messages_async(
++        self,
++        messages: list[ChatCompletionMessageParam],
++        params: ChatParams,
++    ) -> tuple[list[ConversationMessage], DictPrompt]:
++        messages = _reorder_tool_results(messages)
++        conversation, mm_data, mm_uuids = await parse_chat_messages_async(
++            messages,
++            self.model_config,
++            content_format="openai",
++            media_io_kwargs=params.media_io_kwargs,
++            mm_processor_kwargs=params.mm_processor_kwargs,
++            # The native encoder tokenizes each tool-result part separately;
++            # Jinja-oriented joining changes its token IDs.
++            normalize_for_jinja=False,
++        )
++        token_ids = await self._apply_chat_template_async(conversation, params)
++        prompt = parse_dec_only_prompt(token_ids)
++        if mm_data is not None:
++            prompt["multi_modal_data"] = mm_data
++        if mm_uuids is not None:
++            prompt["multi_modal_uuids"] = mm_uuids
++        return conversation, prompt
+--- a/vllm/renderers/registry.py
++++ b/vllm/renderers/registry.py
+@@ -32,6 +32,7 @@
+     "kimi_audio": ("hf", "HfRenderer"),
+     "kimi_k3": ("kimi_k3", "KimiK3Renderer"),
+     "mistral": ("mistral", "MistralRenderer"),
++    "qwen4": ("qwen4", "Qwen4Renderer"),
+     "terratorch": ("terratorch", "TerratorchRenderer"),
+     "unlimited_ocr2": ("unlimited_ocr2", "UnlimitedOCR2Renderer"),
+ }
+--- a/vllm/tokenizers/registry.py
++++ b/vllm/tokenizers/registry.py
+@@ -58,6 +58,7 @@
+     "kimi_audio": ("kimi_audio", "KimiAudioTokenizer"),
+     "kimi_k3": ("hf", "CachedHfTokenizer"),
+     "mistral": ("mistral", "MistralTokenizer"),
++    "qwen4": ("hf", "CachedHfTokenizer"),
+     # Inkling uses the plain HF tokenizer for token operations; the "inkling"
+     # mode exists to select the InklingRenderer, which renders chat to
+     # token ids natively (Inkling has no Jinja chat template).
+--- a/vllm/tool_parsers/__init__.py
++++ b/vllm/tool_parsers/__init__.py
+@@ -218,6 +218,10 @@
+         "qwen3_engine_tool_parser",
+         "Qwen3EngineToolParser",
+     ),
++    "qwen4": (
++        "qwen4_engine_tool_parser",
++        "Qwen4EngineToolParser",
++    ),
+     "ripple": (
+         "ripple_engine_tool_parser",
+         "RippleEngineToolParser",
+--- /dev/null
++++ b/vllm/tool_parsers/qwen4_engine_tool_parser.py
+@@ -0,0 +1,8 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++
++from vllm.parser.engine.registered_adapters import Qwen4ParserToolAdapter
++
++
++class Qwen4EngineToolParser(Qwen4ParserToolAdapter):  # type: ignore[valid-type, misc]
++    structural_tag_model = "qwen_3_coder"
+--- a/vllm/transformers_utils/config.py
++++ b/vllm/transformers_utils/config.py
+@@ -442,6 +442,18 @@
+             }
+             kwargs.setdefault("name_or_path", str(model))
+             config = Gemma4TextConfig.from_dict(config_dict, **kwargs)
++        elif model_type == "qwen4_moe":
++            from transformers import Qwen4ExpConfig
++
++            # Temporary adapter until Transformers supports qwen4_moe configs.
++            for section in ("text", "vision"):
++                if f"{section}_config" in config_dict:
++                    config_dict[f"{section}_config"]["model_type"] = (
++                        f"qwen4_exp_{section}"
++                    )
++            config_dict["model_type"] = "qwen4_exp"
++            kwargs.setdefault("name_or_path", str(model))
++            config = Qwen4ExpConfig.from_dict(config_dict, **kwargs)
+         elif model_type in _THINKER_MODEL_TYPES and "thinker_config" in config_dict:
+             thinker_config = config_dict.pop("thinker_config")
+             kwargs.setdefault("name_or_path", str(model))
+--- a/vllm/utils/gc_utils.py
++++ b/vllm/utils/gc_utils.py
+@@ -3,6 +3,7 @@
+ import ctypes
+ import gc
+ import json
++import os
+ import time
+ from collections import Counter
+ from collections.abc import Iterable
+@@ -131,6 +132,9 @@
+     gc.collect(0)
+     # Freeze all GC tracked objects
+     gc.freeze()
++    if os.environ.get("VLLM_QWEN4_PLE_NF4_WARMUP") == "host":
++        # Return unused startup heap pages once, outside the inference loop.
++        ctypes.CDLL(None).malloc_trim(0)
+
+
+ _T = TypeVar("_T")

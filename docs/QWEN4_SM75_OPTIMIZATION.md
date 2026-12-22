@@ -329,3 +329,41 @@ can precede full PLE residency. Verify the lock before measuring cold
 prefill. Without the watcher, this mode skips the early read and leaves
 the table demand-paged. Restore the original image and `PLE_NF4_WARMUP=1`
 to revert the loading changes.
+
+## Optional vLLM 0.35.0 port for the v35 DFlash2 route
+
+This separate image uses the official vLLM 0.35.0 base and the SM75 work of
+vLLM 2080 Ti Definitive Edition (github.com/weicj). It rebuilds five CUDA
+extensions against the image's own PyTorch and Python. The patches add the
+Qwen4 checkpoint, renderer and parser adapters, attention-mix feature capture,
+host-staged NF4 PLE, FP8 index and Q4-BMS paths, and the SM75 DFlash2 kernels.
+The draft's long sliding window distributes only the visible tiles across
+segments, adapting the approach in [#291](https://github.com/weicj/vLLM-2080Ti-Definitive/pull/291)
+to 0.35.0. The original launcher defaults and shared image remain unchanged.
+
+From the repository root, set `TEST_GPU` to one free SM75 device and
+`GPU_DEVICES` to the two GPU IDs separated by a comma. Use a fresh
+`CONTAINER_NAME` because the script removes an existing container with that name.
+Configure the host watcher above for the same name. Set `W4A16_MODEL_DIR` to
+the v35 main checkpoint on the host. Use container-visible paths under
+`/mnt/docker/models` for the matching v35 draft and NF4 table.
+Choose a distinct `KV_FORMAT_SUBDIR` per main/draft pair. The launcher appends
+`-vllm035` to the disk KV subdirectory, separates compilation caches, preserves
+the v35 image size limits and omits the removed Mamba cache mode argument.
+```bash
+port=docker/sm75/qwen4/vllm035
+docker build --network=none -f "$port/Dockerfile" -t vllm-local:qwen4-035 .
+docker run --rm -i --gpus "device=$TEST_GPU" --entrypoint python3 \
+  vllm-local:qwen4-035 - < "$port/test_draft.py"
+
+SM75_VLLM_035=1 GPU_DEVICES="${GPU_DEVICES:?}" HOST=127.0.0.1 \
+  CONTAINER_NAME="${CONTAINER_NAME:?}" \
+  W4A16_MODEL_DIR="${W4A16_MODEL_DIR:?}" DFLASH2_MODEL_DIR="${DFLASH2_MODEL_DIR:?}" \
+  PLE_NF4_PATH="${PLE_NF4_PATH:?}" PLE_NF4_WARMUP=host \
+  KV_FORMAT_SUBDIR="${KV_FORMAT_SUBDIR:?}" \
+  Q4BMS_KV=1 INDEXER_FP8=1 Q4BMS_PREFILL_STAGE_TOKENS=28224 \
+  SM75_HC_SP=1 SM75_HC_FUSE=1 SM75_GDN_DECODE_FUSE=1 \
+  SM75_MOE_ROUTER_FUSE=1 SM75_DFLASH2_OPT=1 \
+  SM75_PLE_AUX_STREAM=1 SM75_PLE_READAHEAD=1 \
+  bash tools/qwen4-sm75/start_qwen4_w4a16_disk_kv.sh
+```
