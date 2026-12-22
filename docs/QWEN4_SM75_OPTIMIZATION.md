@@ -266,6 +266,145 @@ All eight pairs improved. Each GPU swept 260 full-step widths with an independen
 
 A separate run of the built Wave 9 image without the A/B switch measured 7,345 and 6,962 tok/s at 34K and 113K. It also passed mixed-length requests, warm prefix reuse, tool calling and a strict JSON schema check. The 999,897-token cold request reached 5,216 tok/s with 191.68 s TTFT. An earlier [same-day run](../README.md) on Wave 8 + #5 used the same input and settings and reached 3,982 tok/s with 251.10 s TTFT. The observed +31.0% is a single run per image. Both recovered all three markers inside a Markdown code fence and failed the raw JSON check on this prompt. No decode gain is claimed.
 
+## Experimental Wave 13 image
+
+Build on Wave 9 and select a free SM75 GPU for the standalone tests. Both switches are independent and off by default.
+
+```bash
+docker build --network=none -f docker/sm75/qwen4/wave13/Dockerfile \
+  --build-arg BASE_IMAGE=vllm-local:wave9 -t vllm-local:wave13 .
+for test in hc_prepack dflash2_depth; do
+  docker run --rm --network none --gpus "device=$TEST_GPU" \
+    -e SM75_HC_FUSE=1 -v "$PWD/tests/standalone_tests:/tests:ro" \
+    --entrypoint python3 vllm-local:wave13 "/tests/test_sm75_${test}.py"
+done
+```
+
+Use the Wave 9 launch procedure with `IMAGE=vllm-local:wave13` and a separate SSD cache directory. In `tools/qwen4-sm75/start_qwen4_w4a16_disk_kv.sh` set `MAX_NUM_SEQS=1`, `DFLASH2_DRAFT_TOKENS=7` and pass the switches below as environment variables. Unset them or switch back to Wave 9 to roll back.
+
+* `SM75_HC_PREFILL_PREPACK=1` with `SM75_HC_FUSE=1` prepares FP16 HC up projections when the weights load. The design follows [Shale's reuse of FP16 projections](https://github.com/2954-ly/shale/tree/4794367988d74a29389d075eda0f5c6aa85a8fe5). Each eligible projection takes 4 MiB per GPU, or 320 MiB for 80 on this model. Allow for the smaller KV budget. The 4,032 and 2,016 row paths reuse the original Wave 8 layout. Decode still reads FP8.
+* `SM75_DFLASH2_DEPTH=1` with `SM75_MOE_ROUTER_FUSE=1` adapts [H-vLLM HybridSpec](https://github.com/HHD-Qixuan/H-vLLM/blob/1738137340acbbde22f33fd0d8250018a37c8781/docker/sm75/qwen4/hvllm/hybrid_spec.py) to Qwen4 FP16 execution on two SM75 cards. Use greedy DFlash2 and standard rejection. On full single-request K7 replays at temperature zero, both ranks use the same depth. The graph keeps eight rows. Unused rows repeat the first row's expert routing to reduce distinct experts read. The rejection sampler masks the unused proposals and keeps the last valid target prediction. Other steps use the full depth. The target vocabulary and draft weights are unchanged.
+
+The depth calculation uses the unscaled DFlash2 Top16 scores, with H's continuation prior of 0.80. The sigmoid parameters and step costs apply only to this experiment. They come from 6,519 instrumented verification steps on 4K Chinese technical and code prompts, including 983 conditional outcomes exposed by full-depth verification. For M=2 through 8 we took the median summed GPU stage times per prompt at fixed depth, then averaged the two medians. The range was 12.28 to 13.55 ms per step. A different drafter, quantization or GPU may change the tradeoff.
+
+### Wave 13 measurements
+
+The isolated host used two 22 GiB RTX 2080 Ti cards with NVLink and a 250 W limit per card. The target was the v33 DPO fine-tune of Qwen4-35B-A3B (W4A16 experts, W8 dense, FP8 head), with TP2, Q4-BMS KV, FP8 indexer, NF4-g32 PLE and DFlash2-Agent K7 in FP16. We used greedy sampling, temperature zero, thinking off, one request at a time, a fresh cache salt per request and 4,096 batched tokens. Set `SM75_HC_SP=1`, `Q4BMS_KV=1` and `INDEXER_FP8=1` to reproduce the corresponding Wave 9 options.
+
+* In a same-process switch test, HC prepacking reduced time to first visible text in five out of five pairs. The median of three 32,790-token code prompts went from 4.476 to 4.418 s. The 34,020 and 115,818-token retrieval prompts went from 4.644 to 4.593 s and 16.679 to 16.546 s. All three tags matched in each retrieval. With prepacking, the host's original `GPU_MEM_UTIL=0.77` allowed only 1,024,128 KV tokens. We used `GPU_MEM_UTIL=0.79` for the isolated 1,048,576-token runs. Check the actual KV budget at startup.
+* In a separate interleaved experiment on 47 local test groups with two windows each, the calibrated depth policy alone increased aggregate decode from 145.50 to 150.53 tok/s (+3.46%, 95% paired group bootstrap interval +1.69% to +5.25%, 5,000 resamples). Each window generated up to 64 tokens. Decode divides the sum of output counts less one per response by the sum of first-to-last token intervals. PLE residency was checked around each window. Repeating the original path matched only 17 of 94 output ID sequences exactly. These timings cannot establish answer quality or bitwise equivalence.
+* On separate launches at 0.79, the diagnostic run with only prepacking active and the final build with both switches gave 143.17 and 147.43 tok/s respectively on the same 94 windows (+2.98%). Restricting to the 39 groups with full PLE residency before and after both windows on both runs gave 145.56 and 149.41 tok/s (+2.64%). Run order and system variation remain confounders.
+* On fixed 512-token throughput tests (4K Chinese technical, 4K code and 32K code, three runs each), the Wave 9 repeat, prepack-only diagnostic and combined build gave 232.11, 245.96 and 242.67 tok/s. The combined build trailed the diagnostic on 32K code (302.44 vs 319.56 tok/s). Prepacking only changes prefill. Do not attribute differences in decode across restarts to prepacking. Evaluate both options separately on the intended workload.
+* The combined build reported capacity for 1,149,267 KV tokens at 0.79. One cold 999,897-token archive request returned all three tags as bare JSON, with 189.49 s to first visible text (5,277 input tok/s, versus 190.76 s on Wave 9). One run per build is insufficient to establish a speedup. Tool selection and a simulated tool-result turn, strict JSON Schema, prefix reuse and switching from temperature 0.7 back to greedy passed. All 12 free-length answers stopped naturally. The Python and log extraction tests passed. One story missed the required final phrase and the unconstrained JSON task included a Markdown fence. This build remains experimental.
+
+## Experimental Wave 14 decode kernels
+
+Start with the Wave 13 image above. All new flags are off by default. Use the
+separate `tools/qwen4-sm75/start_qwen4_w4a16_disk_kv.sh` launcher and the
+v33 setup described below. These experiments draw on the GPU prefix mask,
+draft vocabulary and tensor-core layout in
+[H-vLLM opt5](https://github.com/HHD-Qixuan/H-vLLM/tree/1738137340acbbde22f33fd0d8250018a37c8781/docker/sm75/qwen4).
+The target stays on v33's W4A16 and channel-scaled FP8 weights.
+
+```bash
+docker build --network=none -f docker/sm75/qwen4/wave14/Dockerfile \
+  --build-arg BASE_IMAGE=vllm-local:wave13 -t vllm-local:wave14 .
+for test in tail draft_w8 marlin dense; do
+  docker run --rm --network none --gpus "device=$TEST_GPU" \
+    -v "$PWD/tests/standalone_tests:/tests:ro" \
+    --entrypoint python3 vllm-local:wave14 "/tests/test_sm75_${test}.py"
+done
+```
+
+* `SM75_DFLASH2_TAIL=1` shares Wave 13's device depth with 30 GDN and
+  10 QSA layers on K7 replays. It needs `SM75_DFLASH2_DEPTH=1` and the
+  Wave 13 router settings. The active prefix bounds recurrence and rollback
+  writes, FP8 indexing and Q4-BMS split/merge. The graph keeps eight rows.
+* `SM75_DFLASH2_W8=1` builds an independent draft Top16 head from the
+  local v33 FP8 LM head, about 145 MiB per GPU. Draft proposals use IDs
+  0–147179 and 248044–248319. Target verification uses the full vocabulary.
+  The loader requires the head and its channel scales in the same safetensors
+  shard. Other configurations use the original proposal path.
+* `SM75_MARLIN_G32=1` packs Top8 routes and computes the two signed
+  group-32 INT4 expert projections directly from v33's Marlin layout.
+  Use `SM75_MARLIN_SORT=1` alone for the metadata path with stock GEMMs.
+* `SM75_DENSE_FP8=1` uses specialized FP8 weight-only projections on
+  measured shapes with FP32 accumulation. The full output head stays on
+  its existing path. Both Marlin switches for experts and the dense path
+  require matching SM75 graph captures at one or eight rows. The tested
+  configuration captures decode only. Eager and prefill kernels stay unchanged.
+
+Use the Wave 9 environment for GPU selection, a free port, an isolated
+container name and disk cache, the v33 model, NF4 table and DFlash2-Agent paths.
+Run the following in the repository root. Unset the last four kernel switches
+and use the Wave 13 image for the control.
+
+```bash
+export IMAGE=vllm-local:wave14 GPU_MEM_UTIL=0.81 MAX_NUM_SEQS=1
+export Q4BMS_KV=1 INDEXER_FP8=1 Q4BMS_PREFILL_STAGE_TOKENS=28224
+export MAX_MODEL_LEN=1048576 DFLASH2_DRAFT_TOKENS=7
+export SM75_GDN_DECODE_FUSE=1 SM75_MOE_ROUTER_FUSE=1 SM75_DFLASH2_OPT=1
+export SM75_PLE_AUX_STREAM=1 SM75_PLE_READAHEAD=1 SM75_HC_FUSE=1 SM75_HC_SP=1
+export SM75_HC_PREFILL_PREPACK=1 SM75_DFLASH2_DEPTH=1
+export SM75_DFLASH2_TAIL=1 SM75_DFLASH2_W8=1 SM75_MARLIN_G32=1 SM75_DENSE_FP8=1
+bash tools/qwen4-sm75/start_qwen4_w4a16_disk_kv.sh
+```
+
+### Wave 14 measurements
+
+Two 22 GiB RTX 2080 Ti cards with NVLink, 250 W each. Single-stream v33
+DPO, TP2, FP16, Q4-BMS KV with FP8 indexer, CPU NF4-g32 PLE, greedy
+DFlash2-Agent K7 and temperature zero. Both images use the same host-side
+PLE pinning, a 4,096-token scheduling budget and a 1,048,576-token context
+limit. The launcher does not install the host memory service.
+
+A six-arm in-process diagnostic used 94 held-out windows in 47 groups
+with a 64-token throughput budget per window. Relative to the instrumented
+Wave 13 baseline (136.73 tok/s), the tail mask gained 2.19%, the W8 draft
+head 2.39% and a local target argmax 0.15%. All three gained 4.99% together.
+Only the tail mask and W8 head moved forward from this comparison. The final
+image also includes the expert and dense kernels tested separately.
+
+Fixed-length results use three prompts (4,119-token Chinese technical
+writing, 4,119-token code and 32,790-token code) repeated three times.
+Each produces 512 tokens with EOS ignored, for throughput only. Aggregate
+decode divides the sum of generated tokens minus one per request by total
+first-to-last content time. Prefill estimates are median input tokens per
+second to first content. Each image ran a first set after two warmups and
+a second set after the million-token test. All requests used fresh cache
+salts. The 12 separate tasks ran to normal EOS without output caps.
+
+The Wave 9 repeat and H-vLLM opt5 are previous-day results on the same
+machine. H used the public RadixArk NVFP4 checkpoint, FP8 KV, K7 and a
+262,144-token limit. Differences include model, quantization and proposer.
+All rates are tok/s.
+
+| Image | Fixed decode | 4K Chinese decode | 4K code decode | 32K code decode | 32K prefill | 12 tasks (s) |
+|---|---:|---:|---:|---:|---:|---:|
+| Wave 9 (prior) | 232.11 | 161.69 | 299.95 | 293.58 | 7498.52 | — |
+| Wave 13 first | 228.66 | 153.71 | 294.61 | 310.57 | 7518.22 | 33.89 |
+| Wave 14 first | 225.82 | 161.13 | 277.2 | 288.06 | 7542.2 | 31.6 |
+| Wave 13 repeat | 242.57 | 165.99 | 304.32 | 327.09 | 7430.03 | 32.865 |
+| Wave 14 repeat | 269.0 | 186.68 | 336.27 | 354.4 | 7434.98 | 29.374 |
+| H-vLLM opt5 (prior) | 369.48 | 297.32 | 416.34 | 424.79 | 5841.64 | 34.819 |
+
+Combining both sets of nine fixed-length runs per image gives 235.41 → 245.53 tok/s (+4.30%)
+from Wave 13 to Wave 14. The first set regressed 1.24%. The 94-window
+replay of the independent images gave 146.20 → 162.95 tok/s (+11.45%, 95% CI +9.06% … +14.12%). Wave 14 was faster in 84 of 94 windows. The interval resamples the
+47 groups 5,000 times. It does not account for load drift between
+processes. On a single cold 999,897-token request per image Wave 13
+gave 190.37 s / 5252.46 tok/s and Wave 14 gave 189.77 s / 5,268.95 tok/s.
+Both recovered all three markers. H-vLLM still leads on aggregate decode.
+
+Wave 14 passed a strict JSON schema request, tool call with result
+continuation, warm prefix reuse, and a switch from sampling back to
+greedy. On both sets of natural completions it wrapped the unconstrained
+JSON task in Markdown. Generated Python passed its own tests, but the
+topological sort used lexicographic order and failed our extra input-order
+tie check. The new projections change reduction order and the W8 proposal
+head changes candidates. Do not assume token equivalence or enable the
+experimental image just from a peak rate.
+
 ## Optional host memory management for NF4 PLE
 
 For the Qwen4 Docker launcher with host IPC and an absolute `PLE_NF4_PATH`, run

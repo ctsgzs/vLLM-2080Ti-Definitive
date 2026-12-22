@@ -1,0 +1,83 @@
+--- a/vllm/model_executor/layers/fused_moe/runner/moe_runner.py
++++ b/vllm/model_executor/layers/fused_moe/runner/moe_runner.py
+@@ -671,4 +671,5 @@
+                     8,
+                     bool(getattr(self.router, "renormalize", True)),
++                    getattr(self, "_sm75_depth", None),
+                 )
+                 if self._quant_method.topk_indices_dtype is not None and (
+--- a/vllm/v1/worker/gpu/spec_decode/rejection_sampler.py
++++ b/vllm/v1/worker/gpu/spec_decode/rejection_sampler.py
+@@ -98,4 +98,5 @@
+     # [max_num_reqs]
+     prefill_len_ptr,
++    depth_ptr,
+     num_logits,
+     BLOCK_SIZE: tl.constexpr,
+@@ -113,4 +114,8 @@
+     # padded first step after a P/D remote KV load).
+     is_placeholder = (local_pos > 0) & (pos - local_pos < prefill_len)
++    # Never commit a row whose expert routing was elided. At the boundary
++    # the preceding (fully evaluated) row supplies the target bonus token.
++    if depth_ptr is not None:
++        is_placeholder = is_placeholder | (local_pos >= tl.load(depth_ptr))
+     token_id = tl.where(is_placeholder, -1, token_id)
+     tl.store(draft_sampled_ptr + block, token_id, mask=mask)
+@@ -125,4 +130,5 @@
+     expanded_local_pos: torch.Tensor,
+     prefill_len: torch.Tensor,
++    depth: torch.Tensor | None = None,
+ ) -> tuple[torch.Tensor, torch.Tensor]:
+     """Gather the input token and position of each logits row.
+@@ -144,4 +150,5 @@
+         expanded_local_pos,
+         prefill_len,
++        depth,
+         num_logits,
+         BLOCK_SIZE=BLOCK_SIZE,
+@@ -444,4 +451,5 @@
+             input_batch.expanded_local_pos,
+             self.sampler.req_states.prefill_len.gpu,
++            getattr(self, "_sm75_depth", None),
+         )
+
+--- a/vllm/v1/worker/gpu/model_runner.py
++++ b/vllm/v1/worker/gpu/model_runner.py
+@@ -19,4 +19,5 @@
+ import functools
+ import gc
++import os
+ import time
+ from collections.abc import Iterable
+@@ -353,4 +354,5 @@
+         self.sampler: Sampler | None = None
+         self.rejection_sampler: RejectionSampler | None = None
++        self.sm75_depth = None
+         self.batch_sharder: BatchSharder | None = None
+         self.prompt_logprobs_worker: PromptLogprobsWorker | None = None
+@@ -553,4 +555,9 @@
+                 mask_stride=self.decode_query_len,
+             )
++
++        if os.getenv("SM75_DFLASH2_DEPTH") == "1":
++            from vllm.v1.worker.gpu.spec_decode.sm75_depth import install_depth
++
++            self.sm75_depth = install_depth(self)
+
+         if self.is_pooling_model and self.is_last_pp_rank:
+@@ -2124,4 +2131,8 @@
+         )
+         self.step_timing.forward_start()
++        if self.sm75_depth is not None:
++            self.sm75_depth.prepare(
++                input_batch, not dummy_run and batch_desc.cg_mode == CUDAGraphMode.FULL
++            )
+
+         # Run model.
+@@ -2393,4 +2404,6 @@
+                     mm_inputs=mm_inputs,
+                 )
++            if self.sm75_depth is not None and num_spec_tokens == 7:
++                self.sm75_depth.ready_for = input_batch.req_ids[0]
+             if self.pcp_manager is not None:
+                 self.pcp_manager.sync_drafts(

@@ -1,0 +1,63 @@
+--- a/qwen4_sm75_decode.cu
++++ b/qwen4_sm75_decode.cu
+@@ -546,5 +546,5 @@
+     float* __restrict__ topk_weights,       // [M, K_TOP]
+     int* __restrict__ topk_ids,             // [M, K_TOP]
+-    int M, int H, bool renormalize) {
++    int M, int H, bool renormalize, const int* active) {
+   const int tid = threadIdx.x;
+   const int warp = tid >> 5;
+@@ -632,5 +632,7 @@
+
+   for (int m = warp; m < M; m += 8) {
+-    const float* row = scratch_logits + m * 256;
++    // Wave 13: inactive verify rows reuse row zero's experts. The sampler
++    // masks these rows, so they cannot extend the accepted prefix.
++    const float* row = scratch_logits + ((active && m >= *active) ? 0 : m) * 256;
+     float vals[8];
+     float local_max = -1e38f;
+@@ -1291,5 +1293,6 @@
+     torch::Tensor topk_ids,
+     int64_t topk,
+-    bool renormalize) {
++    bool renormalize,
++    c10::optional<torch::Tensor> active = c10::nullopt) {
+   const c10::cuda::CUDAGuard guard(hidden.device());
+   const int M = static_cast<int>(hidden.size(0));
+@@ -1301,4 +1304,12 @@
+   TORCH_CHECK(hidden.is_contiguous() && gate_weight.is_contiguous());
+   TORCH_CHECK(topk == 8, "sm75_moe_router_topk specializes for topk=8");
++  const int* depth = nullptr;
++  if (M == 8 && active.has_value()) {
++    TORCH_CHECK(active->is_cuda() && active->device() == hidden.device() &&
++                active->dtype() == torch::kInt32 && active->numel() == 1 &&
++                active->is_contiguous(),
++                "active must be one contiguous CUDA int32 on the hidden device");
++    depth = active->data_ptr<int>();
++  }
+
+   const auto stream = c10::cuda::getCurrentCUDAStream();
+@@ -1310,5 +1321,5 @@
+         topk_weights.data_ptr<float>(),
+         topk_ids.data_ptr<int>(),
+-        M, H, renormalize);
++        M, H, renormalize, depth);
+   } else {
+     sm75_moe_router_topk_tc_kernel<2, 8><<<kRouterTCtas, 256, 0, stream>>>(
+@@ -1318,5 +1329,5 @@
+         topk_weights.data_ptr<float>(),
+         topk_ids.data_ptr<int>(),
+-        M, H, renormalize);
++        M, H, renormalize, depth);
+   }
+   C10_CUDA_KERNEL_LAUNCH_CHECK();
+@@ -1524,5 +1535,8 @@
+         py::arg("norm_eps"), py::arg("norm_gate_sigmoid") = false);
+   m.def("sm75_moe_router_topk", &sm75_moe_router_topk,
+-        "SM75 Tensor Core fused MoE Router GEMM + Softmax + Top-8 + Renormalize (M<=16, E=256)");
++        "SM75 Tensor Core fused MoE Router GEMM + Softmax + Top-8 + Renormalize (M<=16, E=256)",
++        py::arg("hidden"), py::arg("gate_weight"), py::arg("scratch_logits"),
++        py::arg("topk_weights"), py::arg("topk_ids"), py::arg("topk"),
++        py::arg("renormalize"), py::arg("active") = py::none());
+   m.def("sm75_hc_combine_norm", &sm75_hc_combine_norm,
+         "SM75 fused (optional P2P) HC combine + GroupedGemmaRMSNorm");
