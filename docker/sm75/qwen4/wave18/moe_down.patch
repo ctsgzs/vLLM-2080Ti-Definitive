@@ -1,0 +1,34 @@
+--- a/vllm/model_executor/layers/fused_moe/experts/marlin_moe.py
++++ b/vllm/model_executor/layers/fused_moe/experts/marlin_moe.py
+@@ -127,7 +127,7 @@
+     else:
+         gemm = ops.moe_wna16_marlin_gemm
+     # SM75 v35 prefill. Only replace native, unclamped, unweighted Gate+Up and
+-    # SiLU. The original router grouping, second GEMM and combine stay intact.
++    # SiLU. The original router grouping and combine stay intact.
+     if (
+         M == 4032
+         and os.getenv("SM75_MOE_PREFILL_INT8") == "1"
+@@ -172,6 +172,22 @@
+             hidden_states, w1, w1_scale, sorted_token_ids, expert_ids,
+             num_tokens_post_padded, intermediate_cache1, intermediate_cache2,
+         )
++        # The gate guard above checked the unhooked SM75 Top8 path and
++        # Marlin G32 shapes. Reuse only its private activation workspace.
++        if (
++            os.getenv("SM75_MOE_DOWN_INT8") == "1"
++            and output is None
++            and all(t.device == hidden_states.device and t.is_contiguous()
++                    for t in (w2, w2_scale, topk_weights, intermediate_cache3))
++            and w2.data_ptr() % 16 == intermediate_cache2.data_ptr() % 16 == 0
++        ):
++            from .sm75_moe_down import down_int8
++
++            down_int8(
++                intermediate_cache2, w2, w2_scale, sorted_token_ids, expert_ids,
++                num_tokens_post_padded, topk_weights, intermediate_cache3,
++            )
++            return intermediate_cache3
+     else:
+         intermediate_cache1 = gemm(
+             hidden_states,

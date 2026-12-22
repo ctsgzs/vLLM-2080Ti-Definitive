@@ -1,0 +1,63 @@
+--- a/vllm_sm75_flashqla.py
++++ b/vllm_sm75_flashqla.py
+@@ -3,7 +3,9 @@
+
+ from __future__ import annotations
+
++import ctypes
+ import os
++from functools import cache
+ from pathlib import Path
+
+ import torch
+@@ -151,6 +153,15 @@
+         raise ValueError("initial_state must have shape [B, Hv, D, D]")
+
+
++@cache
++def _sm75_gdn_prefill():
++    library = ctypes.CDLL(str(Path(__file__).with_name("_sm75_gdn_prefill.so")))
++    kernel = library.sm75_gdn_prefill
++    kernel.argtypes = [ctypes.c_void_p] * 7 + [ctypes.c_float, ctypes.c_void_p]
++    kernel.restype = ctypes.c_int
++    return kernel
++
++
+ def chunk_gated_delta_rule_fwd_legacy(
+     q: torch.Tensor,
+     k: torch.Tensor,
+@@ -191,7 +202,33 @@
+
+     ext = _load_ext()
+     _debug_sync("after load_ext", q)
+-    out, final_state = ext.gdn_forward(q, k, v, g, beta, initial_state, float(scale))
++    # Qwen4 TP2 dense prefill only. The legacy op updates its FP32 state in place.
++    if (
++        q.shape == (1, 4032, 8, 128)
++        and os.getenv("SM75_GDN_PREFILL") == "1"
++        and v.shape == (1, 4032, 16, 128)
++        and initial_state is not None
++        and q.dtype == torch.float16
++        and g.dtype == initial_state.dtype == torch.float32
++        and q.get_device() == torch.cuda.current_device()
++        and torch.cuda.get_device_capability() == (7, 5)
++        and not torch.compiler.is_compiling()
++        and not torch.cuda.is_current_stream_capturing()
++        and all(t.is_contiguous() and t.device == q.device for t in (q, k, v, g, beta, initial_state))
++        and q.data_ptr() % 16 == k.data_ptr() % 16 == initial_state.data_ptr() % 16 == 0
++        and v.data_ptr() % 4 == 0
++    ):
++        out = torch.empty_like(v)
++        final_state = initial_state
++        status = _sm75_gdn_prefill()(
++            q.data_ptr(), k.data_ptr(), v.data_ptr(), g.data_ptr(), beta.data_ptr(),
++            final_state.data_ptr(), out.data_ptr(), float(scale),
++            torch.cuda.current_stream().cuda_stream,
++        )
++        if status:
++            raise RuntimeError(f"SM75 GDN prefill launch failed ({status})")
++    else:
++        out, final_state = ext.gdn_forward(q, k, v, g, beta, initial_state, float(scale))
+     _debug_tensor("out", out)
+     _debug_tensor("final_state", final_state)
+     _debug_sync("after ext.gdn_forward", out)

@@ -1,0 +1,64 @@
+--- a/vllm/models/qwen4_exp/nvidia/ops/qsa.py
++++ b/vllm/models/qwen4_exp/nvidia/ops/qsa.py
+@@ -4,6 +4,7 @@
+
+ from __future__ import annotations
+
++import os
+ from functools import lru_cache
+
+ import torch
+@@ -824,6 +825,7 @@
+     out: torch.Tensor,
+     *,
+     output_gate: torch.Tensor,
++    compressed_blocks: int = 0,
+ ) -> torch.Tensor:
+     """SM75 prefill fast path for QSA sparse attention with Paged Q4-BMS KV (288 B/tok)."""
+     num_tokens, num_heads, head_dim = q.shape
+@@ -900,6 +902,35 @@
+                 out[r0:r1],
+                 float(attn_scale),
+             )
++            if (
++                c == 4032 and num_tokens == c and compressed_blocks == 512
++                and os.getenv("SM75_QSA_PREFILL") == "1"
++                and req_seq_len <= 260 * 4032  # 260 full pages fit in 1M, up to 353 MiB of scratch.
++                and req_seq_len % 4032 == 0
++                and kv_cache.data_ptr() % 16 == kv_cache.stride(0) % 16 == 0
++                and q.shape == output_gate_view.shape == out.shape == (4032, 8, 256)
++                and q.dtype == output_gate_view.dtype == out.dtype == torch.float16
++                and kv_cache.ndim == 4 and kv_cache.shape[0] > 0
++                and kv_cache.shape[1:] == (4032, 1, 288)
++                and kv_cache.dtype == torch.uint8
++                and kv_cache.stride(1) == 288 and kv_cache.stride(3) == 1
++                and logical_indices.shape == (4032, 2052)
++                and logical_indices.dtype == torch.int32
++                and block_table.dtype == torch.int32 and block_table.stride(1) == 1
++                and 0 <= req_id < block_table.shape[0]
++                and req_seq_len <= block_table.shape[1] * 4032
++                and q.is_cuda and q.get_device() == torch.cuda.current_device()
++                and current_platform.get_device_capability() == (7, 5)
++                and all(x.device == q.device for x in (kv_cache, logical_indices, block_table, output_gate, out))
++                and all(x.is_contiguous() for x in (q, output_gate_view, out, logical_indices))
++                and all(x.data_ptr() % 8 == 0 for x in (q, output_gate_view, out))
++                and not torch.cuda.is_current_stream_capturing()
++            ):
++                from .sm75_qsa_prefill import attention
++
++                attention(q, kv_cache, logical_indices, block_table[req_id],
++                          output_gate_view, out, req_seq_len)
++                continue
+             # Only stage the measured full SM75 chunk. Keep smaller spans
+             # and longer prefixes on the constant-scratch paged kernel.
+             if c == 4032 and req_seq_len <= _q4bms_prefill_stage_tokens():
+--- a/vllm/models/qwen4_exp/nvidia/qsa.py
++++ b/vllm/models/qwen4_exp/nvidia/qsa.py
+@@ -518,6 +518,7 @@
+                 qsa_sparse_paged_attention_prefill_q4bms_sm75(
+                     query, kv_view, selected, attn_metadata.block_table,
+                     token_to_req, seq_lens, out, output_gate=output_gate,
++                    compressed_blocks=block_indices.shape[1],
+                 )
+             else:
+                 qsa_sparse_paged_attention_decode_q4bms_sm75(

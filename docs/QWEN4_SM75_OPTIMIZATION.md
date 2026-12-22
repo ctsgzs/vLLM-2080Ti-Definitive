@@ -687,3 +687,123 @@ t=tests/standalone_tests
 python3 "$t/test_sm75_wave17_prefill.py" --base-url http://127.0.0.1:8000 --million
 python3 "$t/test_sm75_hc_sp.py" --base-url http://127.0.0.1:8000
 ```
+
+## Wave 18 experimental prefill on v35
+
+Build on the Wave 17 image. Keep the Wave 16 and 17 exports, including
+`SM75_MOE_PREFILL_INT8=1`. Set these before the 0.35.0 launch example
+and use separate containers and cache directories for the two runs.
+All three new switches default off. They target full 4,032-token prefill
+chunks on SM75. Decode and partial chunks retain their existing kernels.
+
+```bash
+docker build --network=none -f docker/sm75/qwen4/wave18/Dockerfile -t vllm-local:qwen4-w18 .
+export IMAGE=vllm-local:qwen4-w18 SM75_QSA_PREFILL=1
+export SM75_MOE_DOWN_INT8=1 SM75_GDN_PREFILL=1
+```
+
+* `SM75_QSA_PREFILL` keeps the 512 selected groups in order. For a
+  single full chunk with a page-aligned prefix of 2–260 pages, it repacks
+  Q4-BMS rows into four-token groups and unpacks them in registers during
+  attention. Scratch capacity rounds up to the next power of two, with
+  353 bytes per slot and a maximum of 353 MiB per GPU. The persistent KV
+  format stays unchanged.
+* `SM75_MOE_DOWN_INT8` extends Wave 17's Top8 gate/up path. It quantizes
+  the SiLU output in groups of 32 in the existing workspace, fits each
+  scale to the INT8 codes and folds in the route weight. It uses the
+  original W4 Marlin weights and final route sum. This changes rounding
+  and can change generated tokens. With both MoE options enabled, the
+  launcher uses `-a8-down8` in place of `-a8` in the disk KV path.
+* `SM75_GDN_PREFILL` preloads three time steps and uses a 16-lane
+  reduction for the gated delta rule. It updates the FP32 state in place
+  and returns FP16 output.
+
+### Wave 18 measurements
+
+In one process with QSA unchanged, the same 34,020-token retrieval ran
+twice per setting in forward and reverse order, each with a fresh salt.
+Median tok/s were 8,452 with Wave 17, 8,694 with the new down projection,
+8,563 with GDN and 8,819 with both. All eight replies had the three tags.
+
+On captured v35 inputs, median times for gate/up, SiLU, down and route sum
+together fell from 3.219 to 2.615 ms at layer 0 and 2.886 to 2.364 ms at
+layer 19 (24 pairs each). Relative L2 errors against Wave 17 were 0.785%
+and 0.904%. GDN took 18.6–18.8% less time across three input samples
+(40 pairs each), with bitwise identical output and final state. In
+nine interleaved replays per input, the packaged QSA code matched every
+element. It reduced median time including repacking from 7.40 to 7.03 ms
+at 24,192 keys and 13.62 to 9.17 ms at 104,832 keys. Absolute times varied
+as the GPU warmed up. Reordering selected groups changed results and
+was discarded.
+
+The full comparison uses the isolated Wave 17 run above and a later
+Wave 18 run on the same dual 22 GiB RTX 2080 Ti NVLink host at 250 W per
+GPU. Both ran vLLM 0.35.0, v35 W4A16 with FP8 dense weights, TP2, DFlash2
+K7, MTP off, Q4-BMS KV, FP8 index, locked NF4-g32 PLE and disk KV.
+Both reported 1,493,005 tokens of shared GPU KV capacity. The client,
+prompts and order were identical. The 31 serial streaming requests include
+one excluded warmup. The archive ran separately. All had zero cached tokens.
+These are medians of input tokens divided by seconds to first nonempty
+content, with thinking off and temperature zero.
+
+| Prompt | Input tokens | Runs per arm | Wave 17 tok/s | Wave 18 tok/s | Change |
+|---|---:|---:|---:|---:|---:|
+| Chinese design review | 4,119 | 3 | 6,444.3 | 6,874.0 | +6.67% |
+| Python review | 4,119 | 3 | 6,674.1 | 6,892.8 | +3.28% |
+| Python review | 32,790 | 3 | 8,421.8 | 8,852.2 | +5.11% |
+| Log retrieval | 34,020 | 2 | 8,421.4 | 8,841.7 | +4.99% |
+| Log retrieval | 115,818 | 1 | 7,969.8 | 8,780.2 | +10.17% |
+| Archive | 999,897 | 1 | 6,377.4 | 6,987.9 | +9.57% |
+
+All retrieval markers were correct, including the archive JSON. The
+archive returned 60 tokens in one content event on Wave 17 and 18
+events on Wave 18. Time to first content fell from 156.787 to 143.091 s,
+and time to completion from 156.800 to 143.387 s. Both include client
+buffering. The archive and 115,818-token results are single runs.
+
+An earlier Wave 18 build allocated a different QSA scratch size for each
+page count. It completed the archive in 144.981 s but logged 24 failed
+allocation attempts per GPU as PyTorch reclaimed memory. With power-of-two
+capacity, there were zero such warnings. The minimum free GPU memory in
+one-second samples during the archive was 1,084 MiB on Wave 17, 6 MiB
+on the initial build and 468 MiB on the final build on each card.
+
+A separate Wave 17 repeat gave 8,508.7 tok/s on the three 32,790-token
+prompts (+4.0% for Wave 18 against that run). On Wave 18, those three
+requests measured 8,900, 8,852 and 8,834 tok/s. Shorter cases varied more.
+The first Chinese prompt took 0.646 s vs 0.666 s on Wave 17.
+
+By the Wave 16 decode metric, nine fixed-length responses went from
+258.8 to 266.9 tok/s, 12 natural Chinese responses from 157.2 to 160.3
+and three natural Python responses from 444.8 to 439.3. The earlier
+Wave 18 allocation trial measured 257.4 tok/s on the fixed set. All nine
+fixed responses differed from Wave 17. Both generated LRU caches matched
+200 operations each. Topological sort passed 1,536 four-node cases and
+a cycle check. These tests establish neither general quality equivalence
+nor a consistent decode speedup.
+
+A separate CUDA trace of the 115,818-token retrieval confirmed all three
+paths on both ranks. Summing just the QSA attention and staging kernels
+per chunk, the mean rose from 70.0 to 74.5 ms on rank 0 and 75.0 to
+81.0 ms on rank 1 for chunks 2–7. At chunks 20–27 it fell from 110.8
+to 76.8 ms and from 120.0 to 83.2 ms, respectively. The long-prefix
+saving comes after a small early cost.
+
+Four mixed-length retrievals ran concurrently. Tool calls and result
+replay, image recognition, strict JSON and generated Python on a 34K
+log passed. After resetting GPU prefix cache, the 34,020-token replay
+hit 32,256 tokens and accessed 13 disk KV files. The single-request
+limit remains 1,048,576 tokens. Four such requests would exceed the
+shared KV capacity.
+
+Run these three scripts from the repository in the Wave 18 image on
+one idle GPU. Then repeat the Wave 17 HTTP checks above on both isolated
+servers, including `--million` for the archive. Use the same v35 weights,
+draft, PLE residency and cache settings.
+
+```bash
+t=tests/standalone_tests
+python3 "$t/test_sm75_qsa_prefill.py"
+python3 "$t/test_sm75_moe_down.py"
+python3 "$t/test_sm75_gdn_prefill.py"
+```
