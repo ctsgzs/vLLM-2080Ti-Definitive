@@ -1,0 +1,148 @@
+--- a/vllm/model_executor/layers/fused_moe/experts/marlin_moe.py
++++ b/vllm/model_executor/layers/fused_moe/experts/marlin_moe.py
+@@ -126,53 +126,100 @@
+         from .sm75_marlin import sm75_gemm as gemm
+     else:
+         gemm = ops.moe_wna16_marlin_gemm
+-    intermediate_cache1 = gemm(
+-        hidden_states,
+-        intermediate_cache1,
+-        w1,
+-        bias1,
+-        w1_scale,
+-        global_scale1,
+-        w1_zeros,
+-        workspace,
+-        sorted_token_ids,
+-        expert_ids,
+-        num_tokens_post_padded,
+-        topk_weights,
+-        moe_block_size=block_size_m,
+-        top_k=num_topk,
+-        mul_topk_weights=apply_router_weight_on_input,
+-        b_q_type=quant_type,
+-        size_m=M,
+-        size_n=w13_num_shards * N,
+-        size_k=K,
+-        use_atomic_add=False,
+-        use_fp32_reduce=True,
+-        is_zp_float=False,
+-    )
+-    activation_input = intermediate_cache1.view(-1, w13_num_shards * N)
+-    if activation_func is None:
+-        config = (
+-            ApplyMoEActivationConfig()
+-            if activation_config is None
+-            else activation_config
+-        )
+-        apply_moe_activation(
+-            activation,
+-            intermediate_cache2,
+-            activation_input,
+-            activation_config=config,
+-            topk_ids=topk_ids,
+-            expert_map=expert_map,
++    # SM75 v35 prefill. Only replace native, unclamped, unweighted Gate+Up and
++    # SiLU. The original router grouping, second GEMM and combine stay intact.
++    if (
++        M == 4032
++        and os.getenv("SM75_MOE_PREFILL_INT8") == "1"
++        and K == 2048 and N == 256 and num_topk == 8 and block_size_m == 64
++        and not sm75_g32 and not apply_router_weight_on_input
++        and mul_topk_weights_in_gemm2 and expert_map is None
++        and activation == MoEActivation.SILU
++        and getattr(activation_func, "__func__", None) is mk.FusedMoEExpertsModular.activation
++        and type(activation_func.__self__) is MarlinExperts
++        and activation_func.__self__._lora_context is None
++        and not activation_func.__self__._uses_post_gemm2_hook(M)
++        and activation_config is not None
++        and activation_config is activation_func.__self__.activation_config
++        and activation_config.clamp_limit is None
++        and all(v is None for v in (
++            bias1, bias2, global_scale1, global_scale2, w1_zeros, w2_zeros
++        ))
++        and quant_type == scalar_types.uint4b8
++        and w1.shape == (256, 128, 1024) and w2.shape == (256, 16, 4096)
++        and w1_scale.shape == (256, 64, 512) and w2_scale.shape == (256, 8, 2048)
++        and w1.dtype == w2.dtype == torch.int32
++        and hidden_states.dtype == w1_scale.dtype == w2_scale.dtype == torch.float16
++        and intermediate_cache1.dtype == intermediate_cache2.dtype == torch.float16
++        and topk_ids is not None and topk_ids.shape == topk_weights.shape == (M, 8)
++        and topk_ids.dtype == torch.int32 and topk_weights.dtype == torch.float32
++        and sorted_token_ids.dtype == expert_ids.dtype == num_tokens_post_padded.dtype == torch.int32
++        and hidden_states.is_cuda and current_platform.is_cuda()
++        and hidden_states.get_device() == torch.cuda.current_device()
++        and current_platform.get_device_capability() == (7, 5)
++        and not torch.compiler.is_compiling()
++        and not torch.cuda.is_current_stream_capturing()
++        and all(t.is_contiguous() and t.device == hidden_states.device for t in (
++            w1, w1_scale, hidden_states, sorted_token_ids, expert_ids,
++            num_tokens_post_padded, intermediate_cache1, intermediate_cache2
++        ))
++        and all(t.data_ptr() % 16 == 0 for t in (hidden_states, w1, intermediate_cache1))
++        and intermediate_cache2.data_ptr() % 4 == 0
++    ):
++        from .sm75_moe_prefill import gate_up_silu
++
++        gate_up_silu(
++            hidden_states, w1, w1_scale, sorted_token_ids, expert_ids,
++            num_tokens_post_padded, intermediate_cache1, intermediate_cache2,
+         )
+     else:
+-        activation_func(
+-            activation,
+-            intermediate_cache2,
+-            activation_input,
+-            topk_ids=topk_ids,
+-            expert_map=expert_map,
+-        )
++        intermediate_cache1 = gemm(
++            hidden_states,
++            intermediate_cache1,
++            w1,
++            bias1,
++            w1_scale,
++            global_scale1,
++            w1_zeros,
++            workspace,
++            sorted_token_ids,
++            expert_ids,
++            num_tokens_post_padded,
++            topk_weights,
++            moe_block_size=block_size_m,
++            top_k=num_topk,
++            mul_topk_weights=apply_router_weight_on_input,
++            b_q_type=quant_type,
++            size_m=M,
++            size_n=w13_num_shards * N,
++            size_k=K,
++            use_atomic_add=False,
++            use_fp32_reduce=True,
++            is_zp_float=False,
++        )
++        activation_input = intermediate_cache1.view(-1, w13_num_shards * N)
++        if activation_func is None:
++            config = (
++                ApplyMoEActivationConfig()
++                if activation_config is None
++                else activation_config
++            )
++            apply_moe_activation(
++                activation,
++                intermediate_cache2,
++                activation_input,
++                activation_config=config,
++                topk_ids=topk_ids,
++                expert_map=expert_map,
++            )
++        else:
++            activation_func(
++                activation,
++                intermediate_cache2,
++                activation_input,
++                topk_ids=topk_ids,
++                expert_map=expert_map,
++            )
+
+     if output is None:
+         output = intermediate_cache3

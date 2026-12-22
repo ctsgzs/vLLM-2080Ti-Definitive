@@ -1,0 +1,40 @@
+--- a/vllm/models/qwen4_exp/nvidia/hyperconnection.py
++++ b/vllm/models/qwen4_exp/nvidia/hyperconnection.py
+@@ -207,4 +207,9 @@
+             and self.hc_lowrank % 32 == 0
+         )
++        self._sm75_hc_prefill_fp16 = (
++            self._use_sm75_hc_fuse
++            and self.hc_lowrank == 256
++            and os.getenv("SM75_PREFILL_FP16") == "1"
++        )
+         if self._use_sm75_hc_fuse:
+             self.input_mix_weight_up._sm75_hc_up_raw_fp8 = True
+@@ -237,5 +242,26 @@
+                 self.hc_count,
+             )
+-        down_and_injection = self.input_mix_weight_down_block_inject(xn)
++        down = self.input_mix_weight_down_block_inject
++        if (
++            self._sm75_hc_prefill_fp16
++            and num_tokens in (2016, 4032)
++            and type(down) is MergedColumnParallelLinear
++            and down.weight.shape == (272, 8192)
++            and down.weight.device == xn.device
++            and xn.is_cuda
++            and xn.shape == (num_tokens, 8192)
++            and xn.dtype == down.weight.dtype == torch.float16
++            and xn.is_contiguous()
++            and down.weight.is_contiguous()
++            and not torch.compiler.is_compiling()
++            and not torch.cuda.is_current_stream_capturing()
++        ):
++            from vllm.model_executor.kernels.linear.scaled_mm.sm75_prefill import (
++                prefill_mm,
++            )
++
++            down_and_injection = prefill_mm(xn, down.weight)
++        else:
++            down_and_injection = down(xn)
+         split_sizes = [self.hc_lowrank, self.hc_count, self.pad_size]
+         lowrank, injection, _ = down_and_injection.split(split_sizes, dim=-1)

@@ -1,0 +1,44 @@
+--- a/vllm/models/qwen4_exp/nvidia/ops/qsa_indexer.py
++++ b/vllm/models/qwen4_exp/nvidia/ops/qsa_indexer.py
+@@ -1,6 +1,8 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ """Triton kernels for Qwen4Exp QSA index selection."""
++
++import os
+
+ import torch
+
+@@ -870,6 +872,20 @@
+             and q.data_ptr() % 16 == 0
+             and k_req.data_ptr() % 16 == 0
+         )
++        # Restrict to Wave 9's checked TP2 FP8-cache prefill shapes. Decode
++        # and explicitly requested top-k backends keep their existing operators.
++        use_topk512 = (
++            use_mma
++            and block_topk == 512
++            and k_cache.dtype == torch.uint8
++            and topk_backend == "auto"
++            and visible_blocks.is_contiguous()
++            and block_indices.is_contiguous()
++            and os.getenv("SM75_QSA_TOPK") == "1"
++        )
++        if use_topk512:
++            import _qwen4_sm75_topk
++
+         if use_mma:
+             # Only FP32 logits occupy the buffer. Pack whole 32-row CTA tiles.
+             rows_per_chunk = min(960, max_logits_bytes // (logits_w * 4 * 32) * 32)
+@@ -897,6 +913,11 @@
+                     torch.relu(scores).view(c, num_heads, req_max_vis).sum(dim=1, dtype=torch.float32)
+                 )
+                 del scores
++            if use_topk512:
++                _qwen4_sm75_topk.topk512(
++                    logits_chunk, visible_blocks[cs:ce], block_indices[cs:ce]
++                )
++                continue
+             _topk(
+                 logits_chunk,
+                 visible_blocks[cs:ce],

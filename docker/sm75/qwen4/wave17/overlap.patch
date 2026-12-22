@@ -1,0 +1,145 @@
+--- a/vllm/models/qwen4_exp/nvidia/model.py
++++ b/vllm/models/qwen4_exp/nvidia/model.py
+@@ -3,6 +3,7 @@
+ """Inference-only Qwen4Exp model."""
+
+ from collections.abc import Iterable
++from functools import cache
+ from itertools import islice
+
+ import os
+@@ -14,7 +15,7 @@
+ from vllm import envs
+ from vllm.config import VllmConfig
+ from vllm.config.kernel import NATIVE_MEGA_MOE_BACKENDS
+-from vllm.distributed import get_pp_group, tensor_model_parallel_all_reduce
++from vllm.distributed import get_pp_group, get_tp_group, tensor_model_parallel_all_reduce
+ from vllm.forward_context import get_forward_context, is_forward_context_available
+ from vllm.model_executor.layers.fusion.mm_input_norm import build_mm_input_norm
+ from vllm.model_executor.layers.logits_processor import LogitsProcessor
+@@ -205,6 +206,55 @@
+     return enabled and (not full_chunk_only or positions.shape[-1] == 4032)
+
+
++@cache
++def _sm75_gdn_ag_stream(device: torch.device) -> torch.cuda.Stream:
++    from vllm.logger import init_logger
++
++    init_logger(__name__).info("SM75 TP2 GDN prefill overlapping QKVZ with PyNCCL")
++    return torch.cuda.Stream(device=device, priority=-1)
++
++
++def _sm75_gdn_gather_project(
++    attn: QwenGatedDeltaNetAttention, x: torch.Tensor
++) -> tuple[torch.Tensor, torch.Tensor] | None:
++    """Compute this rank's QKVZ rows while its peer's HC rows are in flight."""
++    weight = getattr(attn.in_proj_qkvz, "_sm75_prefill_weight", None)
++    if (
++        weight is None
++        or x.shape != (2016, 2048)
++        or x.dtype != torch.float16
++        or not x.is_cuda
++        or not x.is_contiguous()
++        or weight.shape != (6144, 2048)
++        or weight.device != x.device
++        or weight.dtype != x.dtype
++        or not weight.is_contiguous()
++        or torch.cuda.is_current_stream_capturing()
++    ):
++        return None
++    # This 8,257,536 byte shard exceeds the SM75 custom gather cap. Use
++    # the same TP communicator as the normal dim-0 PyNCCL path.
++    comm = getattr(get_tp_group().device_communicator, "pynccl_comm", None)
++    if comm is None or comm.disabled:
++        return None
++    from vllm.model_executor.kernels.linear.scaled_mm.sm75_prefill import prefill_mm
++
++    rank = attn.tp_rank
++    main = torch.cuda.current_stream(x.device)
++    aux = _sm75_gdn_ag_stream(x.device)
++    # Allocate on the main stream. Join the auxiliary stream before returning
++    # either tensor, so BA and DFlash2 see the original complete rank order.
++    full = x.new_empty((4032, 2048))
++    y = x.new_empty((4032, 6144))
++    parts = y.chunk(2)
++    aux.wait_stream(main)
++    comm.all_gather(full, x, stream=aux)
++    prefill_mm(x, weight, out=parts[rank])
++    main.wait_stream(aux)
++    prefill_mm(full.chunk(2)[1 - rank], weight, out=parts[1 - rank])
++    return full, y
++
++
+ class Qwen4ExpDecoderLayer(nn.Module):
+     def __init__(
+         self,
+@@ -219,6 +269,15 @@
+
+         self.config = config
+         self.layer_type = layer_type
++        self._sm75_gdn_ag_overlap = (
++            layer_type == "linear_attention"
++            and os.getenv("SM75_GDN_AG_OVERLAP") == "1"
++            and vllm_config.lora_config is None
++            and not vllm_config.parallel_config.use_ubatching
++            and vllm_config.parallel_config.tensor_parallel_size == 2
++            and current_platform.is_cuda()
++            and current_platform.get_device_capability() == (7, 5)
++        )
+         # MoE SP also enables HC SP, while HC SP can be enabled independently.
+         self.use_hc_sequence_parallel = is_hc_sequence_parallel_enabled(vllm_config)
+         self._hc_sp_full_chunk_only = (
+@@ -364,12 +423,27 @@
+         else:
+             hidden_states, block_input, injection = attn_hc.mix(hidden_states)
+
++        projected = None
+         if split:
+-            # Positions retain the full token axis for both text and MRoPE inputs.
+-            block_input = sp_all_gather(block_input)[: positions.shape[-1]]
++            if (
++                self._sm75_gdn_ag_overlap
++                and self._hc_sp_full_chunk_only
++                and not torch.compiler.is_compiling()
++            ):
++                projected = _sm75_gdn_gather_project(self.linear_attn, block_input)
++            if projected is not None:
++                block_input = projected[0]
++            else:
++                # Keep the full token axis for both text and MRoPE inputs.
++                block_input = sp_all_gather(block_input)[: positions.shape[-1]]
+         if dflash_aux_states is not None:
+             dflash_aux_states.append(block_input)
+-        if self.layer_type == "linear_attention":
++        if projected is not None:
++            attn_out = self.linear_attn.forward_cuda(
++                hidden_states=block_input, projected_qkvz=projected[1]
++            )
++            del projected
++        elif self.layer_type == "linear_attention":
+             attn_out = self.linear_attn(hidden_states=block_input)
+         elif self.layer_type in _QSA_LAYER_TYPES:
+             attn_out = self.self_attn(
+--- a/vllm/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py
++++ b/vllm/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py
+@@ -1643,6 +1643,7 @@
+         self,
+         hidden_states: torch.Tensor,
+         qkvz_input: QuantizedActivation | None = None,
++        projected_qkvz: torch.Tensor | None = None,
+     ) -> torch.Tensor:
+         """Forward pass with three parts:
+         1. Input projection
+@@ -1657,7 +1658,11 @@
+         # Part 1: Input Projection
+         # ============================================================
+         qkvz_in = hidden_states if qkvz_input is None else qkvz_input
+-        if self._ba_stream is None:
++        if projected_qkvz is not None:
++            # SM75 Qwen4 TP2 already projected both halves during HC gather.
++            mixed_qkvz = projected_qkvz
++            ba, _ = self.in_proj_ba(hidden_states)
++        elif self._ba_stream is None:
+             mixed_qkvz, _ = self.in_proj_qkvz(qkvz_in)
+             ba, _ = self.in_proj_ba(hidden_states)
+         else:

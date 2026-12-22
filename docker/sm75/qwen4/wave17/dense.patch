@@ -1,0 +1,51 @@
+--- a/vllm/model_executor/kernels/linear/scaled_mm/marlin.py
++++ b/vllm/model_executor/kernels/linear/scaled_mm/marlin.py
+@@ -1,6 +1,7 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+
++import os
+ from collections.abc import Sequence
+
+ import torch
+@@ -80,6 +81,17 @@
+         # Non-block: callers must pass weight in (K, N) layout.
+
+         # A loaded input_scale stays registered; weight-only Marlin ignores it.
++        if (
++            not self.block_quant
++            and os.getenv("SM75_PREFILL_FP16") == "1"
++            and current_platform.is_cuda()
++            and current_platform.get_device_capability() == (7, 5)
++        ):
++            from .sm75_prefill import cache_weight
++
++            layer._sm75_prefill_weight = cache_weight(layer)
++        elif hasattr(layer, "_sm75_prefill_weight"):
++            layer._sm75_prefill_weight = None
+         prepare_fp8_layer_for_marlin(layer, self.size_k_first)
+
+     def apply_weights(
+@@ -92,6 +104,22 @@
+             weight_scale = getattr(layer, self._block_scale_name(layer))
+         else:
+             weight_scale = layer.weight_scale
++        # Only the aligned Qwen4 prefill chunk. Keep decode on Marlin.
++        packed = getattr(layer, "_sm75_prefill_weight", None)
++        if (
++            packed is not None
++            and bias is None
++            and x.shape == (4032, packed.shape[1])
++            and x.is_cuda
++            and x.device == packed.device
++            and x.dtype == torch.float16
++            and x.is_contiguous()
++            and not torch.compiler.is_compiling()
++            and not torch.cuda.is_current_stream_capturing()
++        ):
++            from .sm75_prefill import prefill_mm
++
++            return prefill_mm(x, packed)
+         return apply_fp8_marlin_linear(
+             input=x,
+             weight=layer.weight,

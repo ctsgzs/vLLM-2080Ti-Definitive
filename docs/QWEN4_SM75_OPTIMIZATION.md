@@ -584,3 +584,106 @@ JSON. After resetting the isolated engine's GPU prefix cache, the repeated
 34,020-token prompt hit 32,256 tokens and access events were observed on 13
 disk KV files. This check used the same process. It did not test recovery
 across restarts.
+
+## Wave 17 experimental prefill on v35
+
+Start from the Wave 16 image above. Keep all five Wave 16 exports, then
+set these variables **before** running the 0.35.0 launch example. Use a
+separate container and cache directory. All five prefill options default off.
+
+```bash
+docker build --network=none -f docker/sm75/qwen4/wave17/Dockerfile -t vllm-local:qwen4-w17 .
+export IMAGE=vllm-local:qwen4-w17 SM75_PREFILL_FP16=1 SM75_HC_PREFILL_PREPACK=1
+export SM75_GDN_AG_OVERLAP=1 SM75_MOE_PREFILL_INT8=1 SM75_QSA_TOPK=1
+```
+
+* `SM75_PREFILL_FP16` keeps FP16 copies of six kinds of channel-scaled FP8
+  projections and uses cuBLAS FP16 accumulation on aligned 4,032-row inputs.
+  It also selects FP16 accumulation for the combined hyperconnection (HC)
+  down projection at 2,016 or 4,032 rows. The global torch setting is unchanged.
+* `SM75_HC_PREFILL_PREPACK` reuses Wave 13's conversion of HC up weights at
+  load time. Keep `SM75_HC_FUSE=1`.
+* `SM75_GDN_AG_OVERLAP` requires the cached projection, TP2 and full-chunk
+  HC sequence parallelism. Each rank projects its 2,016 local rows while
+  PyNCCL gathers the other half, then writes the remaining rows in rank order.
+* `SM75_MOE_PREFILL_INT8` quantizes groups of 32 activations for the 4,032-row
+  Top8 expert gate/up projection. The SM75 kernel reads the existing W4
+  Marlin weights and fuses SiLU. Down projection and reduction stay on the
+  original path.
+* `SM75_QSA_TOPK` selects 512 visible blocks on Wave 9's TP2 FP8-index
+  prefill path with the 32 MiB logits budget and automatic backend selection.
+  It refines the cutoff at FP32 precision. Equal scores can select different
+  block IDs. Explicit backend choices keep the original selector.
+
+The launcher appends `-pf16`, `-a8` and `-topk512` for the corresponding
+numerical options. Keep those namespaces separate on custom deployments.
+The target checkpoint and Wave 16 decode kernels are unchanged. Prefill
+rounding, quantization and ties can change subsequent tokens. The projection,
+INT8 and selection experiments drew on [Shale](https://github.com/2954-ly/shale/tree/4794367988d74a29389d075eda0f5c6aa85a8fe5).
+
+### Wave 17 measurements
+
+The comparison uses the isolated Wave 16 run above and a later run of the
+Wave 17 image on the same two 22 GiB RTX 2080 Ti cards, NVLink, 250 W each,
+GPU utilization setting 0.92. Both used vLLM 0.35.0, v35 W4A16 with FP8
+dense weights, DFlash2 K7, MTP off, Q4-BMS KV, FP8 index, locked NF4-g32 PLE
+and disk KV. The same 31 requests ran in order, followed separately by the
+archive. Each had a fresh cache salt and zero cached tokens. The table gives
+medians of prompt tokens divided by time to first nonempty content, measured
+at the streaming chat client with temperature zero and thinking off. One
+warmup is excluded. The archive and 115K rows are single observations.
+
+| Prompt | Input tokens | Runs per arm | Wave 16 tok/s | Wave 17 tok/s | Change |
+|---|---:|---:|---:|---:|---:|
+| Chinese design review | 4,119 | 3 | 5,841.8 | 6,444.3 | +10.31% |
+| Python review | 4,119 | 3 | 5,943.6 | 6,674.1 | +12.29% |
+| Python review | 32,790 | 3 | 7,363.5 | 8,421.8 | +14.37% |
+| Log retrieval | 34,020 | 2 | 7,405.4 | 8,421.4 | +13.72% |
+| Log retrieval | 115,818 | 1 | 7,001.3 | 7,969.8 | +13.83% |
+| Archive | 999,897 | 1 | 5,214.2 | 6,377.4 | +22.31% |
+
+A separate Wave 16 repeat on the same three 32,790-token prompts gave
+7,492.7 tok/s, putting the gain at 12.4% against that run. All retrieval
+markers were correct in the two suites. The archive returned valid JSON.
+First content took 191.762 → 156.787 s and completion took 192.046 →
+156.800 s. Wave 17 returned all 60 output tokens in a single content
+event here. This client metric includes any buffering and does not measure
+pure GPU time.
+
+The fixed-length prompts use [H-vLLM's generators](https://github.com/HHD-Qixuan/H-vLLM/blob/1738137340acbbde22f33fd0d8250018a37c8781/tools/bench_qwen4.py#L208-L277)
+with 4,096 or 32,768 input tokens before chat wrapping, and 512 output
+tokens ignoring EOS for throughput only. Decode as defined for Wave 16
+was 254.0 → 258.8 tok/s over nine fixed responses and 155.9 → 157.2 tok/s
+over 12 natural Chinese responses. Individual outputs differed. These small
+samples do not establish a general decode speedup or equivalent quality.
+
+Component tests guided the selection. With v35 layer inputs, QKVZ took
+1.767 → 1.209 ms and the routed gate/up plus SiLU took 2.073 → 1.436 ms.
+The latter had 0.51% relative L2 error against W4A16. With a 28,224-key
+v35 sample, QSA scoring plus selection took 2.732 → 2.269 ms. In a separate
+TP2 test, overlapping the original Marlin projection with the gather made
+it slower (2.043 → 2.303 ms). The cached FP16 version improved from
+1.647 to 1.325 ms. These timings overlap and cannot be added.
+
+The extra projection copies cost about 1.65 GiB per GPU. Reported shared
+GPU KV capacity fell from 1,979,100 to 1,493,005 tokens. Four mixed-length
+requests and one 1,048,576-token limit are separate capabilities. Four
+full-length requests do not fit together.
+
+Wave 17 passed four simultaneous retrievals, tool call and result, image
+input, strict JSON, sampling followed by greedy decoding and a 34K
+log-to-Python test. After resetting GPU prefix cache, a repeated 34,020-token
+prompt hit 32,256 tokens with reads on 13 disk KV files in the same process.
+
+On idle GPUs in the Wave 17 image, run the standalone scripts
+`test_sm75_prefill_fp16.py`, `test_sm75_moe_prefill.py` and
+`test_sm75_qsa_topk.py` on one card, then `test_sm75_gdn_overlap.py` on both.
+They live in `tests/standalone_tests`. To repeat the cold retrieval cases
+against each warmed, isolated server, run the following commands from the
+repository root. Omit `--million` to run only the two shorter retrievals.
+
+```bash
+t=tests/standalone_tests
+python3 "$t/test_sm75_wave17_prefill.py" --base-url http://127.0.0.1:8000 --million
+python3 "$t/test_sm75_hc_sp.py" --base-url http://127.0.0.1:8000
+```
