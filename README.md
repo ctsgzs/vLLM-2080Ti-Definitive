@@ -5,6 +5,23 @@ Language: English | [简体中文](README.zh-CN.md)
 
 ## 🏆 Dual RTX 2080 Ti (2018 Turing SM75) × Qwen4-35B-A3B Headline Results (`ctsgzs` Fork)
 
+### Wave 18 · Potatoko v35 long-context prefill
+
+**First visible text on a cold 999,897-token archive arrived in 143.09 s, down from 156.79 s on Wave 17.** Both runs recovered all three markers as valid JSON. Each image ran the archive once. The largest relative gain was **+10.17%** on the 115,818-token log.
+
+| Prompt | Input tokens | Runs per arm | Wave 17 tok/s | Wave 18 tok/s | Change |
+|---|---:|---:|---:|---:|---:|
+| Chinese design review | 4,119 | 3 | 6,444.3 | **6,874.0** | +6.67% |
+| Python review | 4,119 | 3 | 6,674.1 | **6,892.8** | +3.28% |
+| Python review | 32,790 | 3 | 8,421.8 | **8,852.2** | +5.11% |
+| Log retrieval | 34,020 | 2 | 8,421.4 | **8,841.7** | +4.99% |
+| Log retrieval | 115,818 | 1 | 7,969.8 | **8,780.2** | +10.17% |
+| Archive | 999,897 | 1 | 6,377.4 | **6,987.9** | +9.57% |
+
+Median input tok/s through the first nonempty streamed content. Each request used a fresh cache salt and reported zero cached tokens. Both images used dual 22 GiB RTX 2080 Ti GPUs at 250 W each, NVLink TP2, vLLM 0.35.0, v35 W4A16 with FP8 dense weights, locked NF4-g32 PLE, Q4-BMS KV, FP8 indexing and v35 DFlash2 K7. MTP and thinking were off, temperature was zero.
+
+The new sparse attention, expert down projection and GDN kernels are opt-in. The 1,048,576-token request limit and four slots share 1,493,005 GPU KV tokens. Decode across nine fixed 512-token responses went from 258.8 to **266.9 tok/s**. All nine outputs changed. These measurements do not establish a consistent decode gain or equivalent quality. [Build, memory use and reproduction](docs/QWEN4_SM75_OPTIMIZATION.md#wave-18-experimental-prefill-on-v35).
+
 ### Wave 17 · Faster cold prefill on Potatoko v35
 
 **A cold 999,897-token archive returned its first visible text in 156.79 seconds, down from 191.76 seconds on Wave 16.** Both responses recovered all three markers as valid JSON. Each image ran this case once. Wave 17 delivered all 60 output tokens in one event.
