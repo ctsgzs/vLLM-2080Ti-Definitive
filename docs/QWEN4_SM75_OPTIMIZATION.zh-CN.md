@@ -414,3 +414,26 @@ docker build -t vllm-local:wave9-host \
 ```
 
 运行上述观察器，在原 NF4 启动命令前设置 `IMAGE=vllm-local:wave9-host PLE_NF4_WARMUP=host`。启用后，Worker 会跳过启动时的整表读取。流式加载 safetensors 时，每个进程读完下一片后才通知 Linux 回收上一片，跳过 FP8 PLE 文件。该 glibc 镜像还会在每个进程完成启动垃圾回收后归还一次闲置堆页。API 就绪时 PLE 可能尚未完全驻留，测冷预填前请核实锁页。若没有运行观察器，该模式会跳过提前读取，按需调入表页。恢复原镜像和 `PLE_NF4_WARMUP=1` 即可撤销加载改动。
+
+## v35 DFlash2 路线可选的 vLLM 0.35.0 移植
+
+独立镜像以官方 vLLM 0.35.0 为底，沿用 vLLM 2080 Ti Definitive Edition（github.com/weicj）的 SM75 工作，使用新镜像内的 PyTorch 和 Python 重编译五个 CUDA 扩展。补丁适配 Qwen4 权重、消息渲染、解析器、注意力混合输入采集、宿主机 NF4 PLE 取行、FP8 索引、Q4-BMS 和 SM75 DFlash2 内核。长文草稿按可见窗口分配计算块，参考 [#291](https://github.com/weicj/vLLM-2080Ti-Definitive/pull/291) 适配 0.35.0。保留原启动器默认值和公共镜像。
+
+在仓库根目录运行。给 `TEST_GPU` 指定一张空闲 SM75 卡，给 `GPU_DEVICES` 指定两个逗号分隔的卡号。脚本会移除同名容器，请使用新的 `CONTAINER_NAME`，并按上节为同名容器启用锁页观察器。`W4A16_MODEL_DIR` 是宿主机的 v35 主模型目录。配套 v35 草稿和 NF4 表使用容器内 `/mnt/docker/models` 下的路径。每组主模型和草稿都要使用单独的 `KV_FORMAT_SUBDIR`。启动器会为磁盘 KV 子目录追加 `-vllm035`，隔离编译缓存，保留 v35 在服图片尺寸限制，并移除新版已取消的 Mamba 缓存模式参数。
+```bash
+port=docker/sm75/qwen4/vllm035
+docker build --network=none -f "$port/Dockerfile" -t vllm-local:qwen4-035 .
+docker run --rm -i --gpus "device=$TEST_GPU" --entrypoint python3 \
+  vllm-local:qwen4-035 - < "$port/test_draft.py"
+
+SM75_VLLM_035=1 GPU_DEVICES="${GPU_DEVICES:?}" HOST=127.0.0.1 \
+  CONTAINER_NAME="${CONTAINER_NAME:?}" \
+  W4A16_MODEL_DIR="${W4A16_MODEL_DIR:?}" DFLASH2_MODEL_DIR="${DFLASH2_MODEL_DIR:?}" \
+  PLE_NF4_PATH="${PLE_NF4_PATH:?}" PLE_NF4_WARMUP=host \
+  KV_FORMAT_SUBDIR="${KV_FORMAT_SUBDIR:?}" \
+  Q4BMS_KV=1 INDEXER_FP8=1 Q4BMS_PREFILL_STAGE_TOKENS=28224 \
+  SM75_HC_SP=1 SM75_HC_FUSE=1 SM75_GDN_DECODE_FUSE=1 \
+  SM75_MOE_ROUTER_FUSE=1 SM75_DFLASH2_OPT=1 \
+  SM75_PLE_AUX_STREAM=1 SM75_PLE_READAHEAD=1 \
+  bash tools/qwen4-sm75/start_qwen4_w4a16_disk_kv.sh
+```

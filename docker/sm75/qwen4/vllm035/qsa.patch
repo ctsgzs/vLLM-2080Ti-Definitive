@@ -1,0 +1,953 @@
+--- a/vllm/models/qwen4_exp/common/qsa_indexer.py
++++ b/vllm/models/qwen4_exp/common/qsa_indexer.py
+@@ -795,7 +795,7 @@
+ class QSAIndexerBackend(AttentionBackend):
+     """Key-only dummy backend for out-of-band QSA indexer cache operations."""
+
+-    supported_dtypes: ClassVar[list[torch.dtype]] = [torch.bfloat16]
++    supported_dtypes: ClassVar[list[torch.dtype]] = [torch.bfloat16, torch.float16]
+     # fp8 entries allow the optional e4m3 compressed indexer cache.
+     supported_kv_cache_dtypes: ClassVar[list[CacheDType]] = [
+         "auto",
+--- a/vllm/models/qwen4_exp/nvidia/qsa.py
++++ b/vllm/models/qwen4_exp/nvidia/qsa.py
+@@ -4,6 +4,7 @@
+
+ from __future__ import annotations
+
++import os
+ from collections.abc import Callable, Iterable
+ from dataclasses import dataclass, replace
+ from typing import ClassVar, cast
+@@ -366,7 +367,7 @@
+ class Qwen4ExpQSABackend(AttentionBackend):
+     """Full-attention backend used by the merged QSA owner."""
+
+-    supported_dtypes: ClassVar[list[torch.dtype]] = [torch.bfloat16]
++    supported_dtypes: ClassVar[list[torch.dtype]] = [torch.bfloat16, torch.float16]
+     # fp8/fp8_e4m3: e4m3 bytes in a uint8 cache, written by reshape_and_cache
+     # with the layer's per-tensor scales and dequantized on load inside the QSA
+     # Triton kernel.
+@@ -457,6 +458,13 @@
+         slot_mapping: torch.Tensor,
+     ) -> None:
+         """Scatter K/V using the same layout and scales as the fused writer."""
++        if kv_cache.shape[-1] == 288 and kv_cache.dtype == torch.uint8:
++            from .ops.qsa import qsa_q4bms_encode_sm75
++
++            qsa_q4bms_encode_sm75(
++                key, value, kv_cache.transpose(1, 2), slot_mapping
++            )
++            return
+         key_cache, value_cache = kv_cache.transpose(1, 2).split(self.head_size, dim=-1)
+         ops.reshape_and_cache_flash(
+             key,
+@@ -482,6 +490,7 @@
+         output_gate: torch.Tensor,
+         block_indices: torch.Tensor,
+         positions: torch.Tensor,
++        seq_lens: torch.Tensor,
+     ) -> torch.Tensor:
+         """Run sparse attention over the owner's indexer-selected K/V rows."""
+         num_tokens = attn_metadata.num_actual_tokens
+@@ -498,6 +507,24 @@
+         token_to_req = token_to_req[:num_tokens]
+         out = output[:num_tokens]
+         output_gate = output_gate[:num_tokens]
++        if layer.sm75_q4bms:
++            from .ops.qsa import (
++                qsa_sparse_paged_attention_decode_q4bms_sm75,
++                qsa_sparse_paged_attention_prefill_q4bms_sm75,
++            )
++
++            kv_view = kv_cache.transpose(1, 2)
++            if use_prefill_config and not torch.cuda.is_current_stream_capturing():
++                qsa_sparse_paged_attention_prefill_q4bms_sm75(
++                    query, kv_view, selected, attn_metadata.block_table,
++                    token_to_req, seq_lens, out, output_gate=output_gate,
++                )
++            else:
++                qsa_sparse_paged_attention_decode_q4bms_sm75(
++                    query, kv_view, selected, attn_metadata.block_table,
++                    token_to_req, out, output_gate=output_gate,
++                )
++            return output
+         if self.index_group is None:
+             nvidia_metadata = cast(Qwen4ExpQSANvidiaMetadata, attn_metadata)
+             num_decode_tokens = nvidia_metadata.num_decode_tokens
+@@ -692,8 +719,15 @@
+         model_config = vllm_config.model_config
+         if cache_config is None:
+             raise ValueError("Qwen4Exp QSA requires a paged KV cache")
+-        if model_config.dtype != torch.bfloat16:
+-            raise NotImplementedError("Qwen4Exp QSA currently requires BF16")
++        self.sm75_q4bms = (
++            model_config.dtype == torch.float16
++            and os.environ.get("VLLM_QWEN4_Q4BMS_KV") == "1"
++            and current_platform.get_device_capability() == (7, 5)
++            and cache_config.cache_dtype in ("fp8", "fp8_e4m3")
++            and vllm_config.attention_config.hisparse_config is None
++        )
++        if model_config.dtype != torch.bfloat16 and not self.sm75_q4bms:
++            raise NotImplementedError("Qwen4Exp QSA requires BF16 or SM75 Q4-BMS")
+         if cache_config.cache_dtype not in (
+             "auto",
+             "bfloat16",
+@@ -736,6 +770,8 @@
+             raise ValueError("TP size must be divisible by replicated QSA KV heads")
+         self.num_kv_heads = max(1, self.total_num_kv_heads // tp_size)
+         self.head_dim = int(config.head_dim or self.hidden_size // self.total_num_heads)
++        if self.sm75_q4bms and (self.head_dim != 256 or self.num_kv_heads != 1):
++            raise NotImplementedError("SM75 Q4-BMS requires one 256-wide KV head per rank")
+         self.q_size = self.num_heads * self.head_dim
+         self.kv_size = self.num_kv_heads * self.head_dim
+         self.scaling = self.head_dim**-0.5
+@@ -849,6 +885,8 @@
+             if self.kv_cache_torch_dtype == torch.uint8
+             else torch.bfloat16
+         )
++        if self.sm75_q4bms:
++            self.q_dtype = torch.float16
+         self.flashinfer_qsa_supported = (
+             index_group is None
+             and is_flashinfer_qsa_supported(
+@@ -865,7 +903,8 @@
+         # them take the separate kernels. The fused writer receives an fp8
+         # pointer, which Triton cannot lower below sm_89.
+         self.use_fused_qsa_prepare = (
+-            self.use_fused_qk_norm_rope_gate
++            not self.sm75_q4bms
++            and self.use_fused_qk_norm_rope_gate
+             and self.indexer.use_fused_pre_indexer
+             and (
+                 self.kv_cache_torch_dtype != torch.uint8
+@@ -928,6 +967,9 @@
+             topk_buffer_width=self.indexer.output_width,
+             is_index_group_leader=True,
+         )
++        if self.sm75_q4bms:
++            # Packed Q4-BMS stores K and V in 288 bytes per token.
++            spec = replace(spec, head_size=144, head_size_v=144, dtype=torch.uint8)
+         return FullAttentionManager.layer_config(spec)
+
+     @eager_break_during_capture
+@@ -1054,6 +1096,7 @@
+             output_gate=output_gate,
+             block_indices=block_indices,
+             positions=indexer_metadata.logical_positions,
++            seq_lens=indexer_metadata.seq_lens,
+         )
+
+     def forward(
+--- a/vllm/models/qwen4_exp/nvidia/qsa_indexer.py
++++ b/vllm/models/qwen4_exp/nvidia/qsa_indexer.py
+@@ -2,6 +2,7 @@
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ """Qwen4Exp weight-free QSA indexer."""
+
++import os
+ from typing import TYPE_CHECKING, cast
+
+ import torch
+@@ -14,6 +15,7 @@
+ from vllm.model_executor.layers.linear import ReplicatedLinear
+ from vllm.model_executor.layers.quantization import QuantizationConfig
+ from vllm.model_executor.layers.rotary_embedding.mrope import triton_mrope
++from vllm.platforms import current_platform
+
+ from ..common.qsa_indexer import (
+     QSACompressedKeyCache,
+@@ -108,9 +110,19 @@
+         super().__init__()
+         if vllm_config.cache_config is None:
+             raise ValueError("QSA requires a paged KV cache")
+-        if vllm_config.model_config.dtype != torch.bfloat16:
+-            raise NotImplementedError("Qwen4Exp QSA currently requires BF16")
+-
++        activation_dtype = vllm_config.model_config.dtype
++        fp16_sm75 = (
++            activation_dtype == torch.float16
++            and current_platform.get_device_capability() == (7, 5)
++        )
++        if activation_dtype != torch.bfloat16 and not fp16_sm75:
++            raise NotImplementedError("Qwen4Exp QSA requires BF16 or SM75 FP16")
++
++        self.tune_sm75 = (
++            fp16_sm75
++            and vllm_config.model_config.architecture
++            == "Qwen4MoeForConditionalGeneration"
++        )
+         self.layer_id = int(layer_id)
+         self.index_n_heads = int(config.indexer_n_heads)
+         self.index_kv_heads = int(config.indexer_kv_heads)
+@@ -165,9 +177,22 @@
+         # Plain e4m3 without scales: Q and the compressed K are RMSNormed
+         # before quantization, and the logits kernels dot fp8 x fp8 directly.
+         self.indexer_kv_dtype = vllm_config.attention_config.resolve_indexer_kv_dtype(
+-            "bf16"
++            "fp16" if fp16_sm75 else "bf16"
+         )
+-        if self.indexer_kv_dtype == "fp8":
++        self.indexer_fp8_sm75 = (
++            fp16_sm75 and os.environ.get("VLLM_QWEN4_INDEXER_FP8", "0") == "1"
++        )
++        if self.indexer_fp8_sm75 and (
++            self.index_n_heads != 4
++            or self.index_head_dim != 128
++            or self.index_kv_heads != 1
++        ):
++            raise NotImplementedError("SM75 FP8 indexer requires four 128-wide Q heads and one KV head")
++        if fp16_sm75:
++            if self.indexer_kv_dtype != "fp16":
++                raise NotImplementedError("SM75 QSA indexer requires FP16 cache")
++            indexer_dtype = torch.float16
++        elif self.indexer_kv_dtype == "fp8":
+             indexer_dtype = torch.float8_e4m3fn
+         elif self.indexer_kv_dtype == "bf16":
+             indexer_dtype = torch.bfloat16
+@@ -179,7 +204,7 @@
+         self.indexer_dtype = indexer_dtype
+         self.raw_key_cache = QSARawKeyCache(
+             head_size=self.index_head_dim,
+-            dtype=torch.bfloat16,
++            dtype=activation_dtype,
+             cache_rope_positions=vllm_config.model_config.uses_mrope,
+             prefix=f"{cache_prefix}raw_key_cache",
+             cache_config=cache_config,
+@@ -188,7 +213,7 @@
+         )
+         self.compressed_key_cache = QSACompressedKeyCache(
+             head_size=self.index_head_dim,
+-            dtype=indexer_dtype,
++            dtype=torch.uint8 if self.indexer_fp8_sm75 else indexer_dtype,
+             compress_ratio=self.compress_ratio,
+             prefix=f"{cache_prefix}compressed_key_cache",
+             cache_config=cache_config,
+@@ -384,11 +409,20 @@
+                 first_positions,
+                 compressed_keys,
+             )
+-            qsa_store_cache_rows(
+-                compressed_key_cache,
+-                compressed_metadata.slot_mapping,
+-                compressed_keys,
+-            )
++            if compressed_key_cache.dtype == torch.uint8:
++                import _qsa_sm75_sparse
++
++                _qsa_sm75_sparse.qsa_indexer_store_fp8_sm75(
++                    compressed_keys.reshape(-1, self.index_head_dim).contiguous(),
++                    compressed_metadata.slot_mapping,
++                    compressed_key_cache,
++                )
++            else:
++                qsa_store_cache_rows(
++                    compressed_key_cache,
++                    compressed_metadata.slot_mapping,
++                    compressed_keys,
++                )
+             qsa_store_cache_rows(
+                 raw_key_cache,
+                 raw_metadata.slot_mapping,
+@@ -435,6 +469,7 @@
+                 decode_query_len,
+                 block_indices[decode_slice],
+                 self.topk_backend,
++                tune_sm75=self.tune_sm75,
+             )
+
+         # Prefill requests follow the leading decode rows in the reordered batch.
+@@ -453,6 +488,7 @@
+                 block_indices[prefill_slice],
+                 compressed_metadata.max_seq_len,
+                 self.topk_backend,
++                tune_sm75=self.tune_sm75,
+             )
+         expand_qsa_block_indices(
+             block_indices,
+--- a/vllm/models/qwen4_exp/nvidia/ops/qsa.py
++++ b/vllm/models/qwen4_exp/nvidia/ops/qsa.py
+@@ -16,6 +16,12 @@
+ from vllm.triton_utils import HAS_TRITON, tl, triton
+
+
++try:
++    import _qsa_sm75_sparse
++except ImportError:
++    _qsa_sm75_sparse = None
++
++
+ @lru_cache(maxsize=1)
+ def _is_sm120() -> bool:
+     """True on sm_120 (RTX PRO 6000 Blackwell): selects the sm_120 tuning table."""
+@@ -689,6 +695,276 @@
+     return BLOCK_N, num_warps, num_tiles, num_splits
+
+
++@triton.jit
++def _sparse_gather_softmax_scatter_fp16_kernel(
++    sc_ptr,
++    idx_ptr,
++    p_out_ptr,
++    stride_sc_r,
++    stride_sc_h,
++    stride_idx_r,
++    stride_p_r,
++    stride_p_h,
++    attn_scale,
++    seq_len,
++    TOPK: tl.constexpr,
++    BLOCK_K: tl.constexpr,
++) -> None:
++    row = tl.program_id(0)
++    head = tl.program_id(1)
++    valid_count = tl.minimum(tl.load(idx_ptr + row * stride_idx_r + TOPK), TOPK)
++    if valid_count <= 0:
++        return
++    sc_base = sc_ptr + row * stride_sc_r + head * stride_sc_h
++    p_base = p_out_ptr + row * stride_p_r + head * stride_p_h
++    idx_base = idx_ptr + row * stride_idx_r
++    offs = tl.arange(0, BLOCK_K)
++    num_tiles = tl.cdiv(valid_count, BLOCK_K)
++
++    m_i = -1.0e20
++    for t in range(0, num_tiles):
++        c = t * BLOCK_K + offs
++        in_r = c < valid_count
++        tok = tl.load(idx_base + c, mask=in_r, other=-1)
++        valid = in_r & (tok >= 0) & (tok < seq_len)
++        safe_tok = tl.where(valid, tok, 0)
++        val = tl.load(sc_base + safe_tok, mask=valid, other=0.0).to(tl.float32) * attn_scale
++        val = tl.where(valid, val, -1.0e20)
++        m_i = tl.maximum(m_i, tl.max(val, axis=0))
++
++    l_i = 0.0
++    for t in range(0, num_tiles):
++        c = t * BLOCK_K + offs
++        in_r = c < valid_count
++        tok = tl.load(idx_base + c, mask=in_r, other=-1)
++        valid = in_r & (tok >= 0) & (tok < seq_len)
++        safe_tok = tl.where(valid, tok, 0)
++        val = tl.load(sc_base + safe_tok, mask=valid, other=0.0).to(tl.float32) * attn_scale
++        p = tl.where(valid, tl.math.exp(val - m_i), 0.0)
++        l_i += tl.sum(p, axis=0)
++
++    inv_l = tl.where(l_i > 0.0, 1.0 / l_i, 0.0)
++
++    for t in range(0, num_tiles):
++        c = t * BLOCK_K + offs
++        in_r = c < valid_count
++        tok = tl.load(idx_base + c, mask=in_r, other=-1)
++        valid = in_r & (tok >= 0) & (tok < seq_len)
++        safe_tok = tl.where(valid, tok, 0)
++        val = tl.load(sc_base + safe_tok, mask=valid, other=0.0).to(tl.float32) * attn_scale
++        prob = (tl.math.exp(val - m_i) * inv_l).to(tl.float16)
++        tl.store(p_base + safe_tok, prob, mask=valid)
++
++
++def qsa_q4bms_encode_sm75(
++    key: torch.Tensor,
++    value: torch.Tensor,
++    kv_cache: torch.Tensor,
++    slot_mapping: torch.Tensor,
++) -> None:
++    if _qsa_sm75_sparse is None:
++        raise RuntimeError("Q4-BMS KV cache requires _qsa_sm75_sparse extension")
++    _qsa_sm75_sparse.qsa_q4bms_encode_sm75(
++        key.contiguous(),
++        value.contiguous(),
++        kv_cache,
++        slot_mapping,
++    )
++
++
++def qsa_sparse_paged_attention_decode_q4bms_sm75(
++    q: torch.Tensor,
++    kv_cache: torch.Tensor,
++    logical_indices: torch.Tensor,
++    block_table: torch.Tensor,
++    token_to_req: torch.Tensor,
++    out: torch.Tensor,
++    *,
++    output_gate: torch.Tensor,
++) -> torch.Tensor:
++    if q.shape[0] == 0:
++        return out
++    if _qsa_sm75_sparse is None:
++        raise RuntimeError("Q4-BMS KV cache requires _qsa_sm75_sparse extension")
++    attn_scale = q.shape[2] ** -0.5
++    return _qsa_sm75_sparse.qsa_sparse_paged_attention_decode_q4bms_sm75(
++        q,
++        kv_cache,
++        logical_indices,
++        block_table,
++        token_to_req,
++        output_gate.view_as(q),
++        out,
++        float(attn_scale),
++    )
++
++
++@lru_cache(maxsize=1)
++def _q4bms_prefill_stage_tokens() -> int:
++    import os
++
++    return int(os.environ.get("VLLM_QWEN4_Q4BMS_PREFILL_STAGE_TOKENS", "0"))
++
++
++def qsa_sparse_paged_attention_prefill_q4bms_sm75(
++    q: torch.Tensor,
++    kv_cache: torch.Tensor,
++    logical_indices: torch.Tensor,
++    block_table: torch.Tensor,
++    token_to_req: torch.Tensor,
++    seq_lens: torch.Tensor,
++    out: torch.Tensor,
++    *,
++    output_gate: torch.Tensor,
++) -> torch.Tensor:
++    """SM75 prefill fast path for QSA sparse attention with Paged Q4-BMS KV (288 B/tok)."""
++    num_tokens, num_heads, head_dim = q.shape
++    if num_tokens == 0:
++        return out
++    if _qsa_sm75_sparse is None:
++        raise RuntimeError("Q4-BMS KV cache requires _qsa_sm75_sparse extension")
++    device = q.device
++    attn_scale = head_dim**-0.5
++    selection_width = logical_indices.shape[1] - 1
++    output_gate_view = output_gate.view_as(q)
++
++    from vllm.forward_context import get_forward_context
++
++    fc = get_forward_context()
++    span_cache = getattr(fc, "_sm75_qsa_span_cache", None)
++    span_key = (
++        token_to_req.data_ptr(),
++        num_tokens,
++        seq_lens.data_ptr(),
++        seq_lens.numel(),
++    )
++    cached_spans = span_cache.get(span_key) if span_cache is not None else None
++    if cached_spans is not None:
++        spans, seq_lens_list = cached_spans
++    else:
++        t2r = token_to_req.tolist()
++        spans = []
++        start = 0
++        cur = t2r[0]
++        for i in range(1, num_tokens):
++            if t2r[i] != cur:
++                spans.append((start, i, cur))
++                start = i
++                cur = t2r[i]
++        spans.append((start, num_tokens, cur))
++        seq_lens_list = seq_lens.tolist()
++        if span_cache is None:
++            span_cache = {}
++            try:
++                setattr(fc, "_sm75_qsa_span_cache", span_cache)
++            except Exception:
++                span_cache = None
++        if span_cache is not None:
++            span_cache[span_key] = (spans, seq_lens_list)
++
++    for r0, r1, req_id in spans:
++        c = r1 - r0
++        req_seq_len = int(seq_lens_list[req_id]) if req_id < len(seq_lens_list) else 0
++        if req_seq_len <= 0:
++            out[r0:r1].zero_()
++            continue
++        if c < 32:
++            _qsa_sm75_sparse.qsa_sparse_paged_attention_decode_q4bms_sm75(
++                q[r0:r1],
++                kv_cache,
++                logical_indices[r0:r1],
++                block_table,
++                token_to_req[r0:r1],
++                output_gate_view[r0:r1],
++                out[r0:r1],
++                float(attn_scale),
++            )
++            continue
++
++        if req_seq_len > 4096:
++            args = (
++                q[r0:r1],
++                kv_cache,
++                logical_indices[r0:r1],
++                block_table,
++                token_to_req[r0:r1],
++                output_gate_view[r0:r1],
++                out[r0:r1],
++                float(attn_scale),
++            )
++            # Only stage the measured full SM75 chunk. Keep smaller spans
++            # and longer prefixes on the constant-scratch paged kernel.
++            if c == 4032 and req_seq_len <= _q4bms_prefill_stage_tokens():
++                _qsa_sm75_sparse.qsa_sparse_paged_attention_q4bms_staged_sm75(
++                    *args, req_id, req_seq_len
++                )
++            else:
++                _qsa_sm75_sparse.qsa_sparse_paged_attention_q4bms_sm75(*args)
++            continue
++
++        k_fp16 = torch.empty((req_seq_len, head_dim), dtype=torch.float16, device=device)
++        v_fp16 = torch.empty((req_seq_len, head_dim), dtype=torch.float16, device=device)
++        _qsa_sm75_sparse.qsa_q4bms_unpack_paged_sm75(
++            kv_cache, block_table, k_fp16, v_fp16, req_id, req_seq_len
++        )
++
++        # Fast Path 2A: Dense Causal Prefix (<= 2048)
++        if c == req_seq_len and req_seq_len <= min(2048, selection_width):
++            q_sdpa = q[r0:r1].transpose(0, 1).unsqueeze(0)
++            k_sdpa = k_fp16.unsqueeze(0).unsqueeze(0).expand(1, num_heads, req_seq_len, head_dim)
++            v_sdpa = v_fp16.unsqueeze(0).unsqueeze(0).expand(1, num_heads, req_seq_len, head_dim)
++            o = (
++                torch.nn.functional.scaled_dot_product_attention(
++                    q_sdpa, k_sdpa, v_sdpa, is_causal=True, scale=attn_scale
++                )
++                .squeeze(0)
++                .transpose(0, 1)
++            )
++            out[r0:r1] = (o.float() * torch.sigmoid(output_gate_view[r0:r1].float())).to(out.dtype)
++            del k_fp16, v_fp16
++            continue
++
++        # Fast Path 2B (<= 4096): cuBLAS QK + sparse-gather softmax + cuBLAS PV
++        qg = 256
++        buf_rows = min(qg, c)
++        sc_buf = torch.empty((buf_rows, num_heads, req_seq_len), dtype=torch.float16, device=device)
++        p_buf = torch.empty((buf_rows, num_heads, req_seq_len), dtype=torch.float16, device=device)
++        k_t = k_fp16.transpose(0, 1)
++        for gs in range(r0, r1, qg):
++            ge = min(gs + qg, r1)
++            gc = ge - gs
++            sc = sc_buf[:gc]
++            p = p_buf[:gc]
++            torch.matmul(
++                q[gs:ge].reshape(gc * num_heads, head_dim),
++                k_t,
++                out=sc.view(gc * num_heads, req_seq_len),
++            )
++            p.zero_()
++            _sparse_gather_softmax_scatter_fp16_kernel[(gc, num_heads)](
++                sc,
++                logical_indices[gs:ge],
++                p,
++                sc.stride(0),
++                sc.stride(1),
++                logical_indices.stride(0),
++                p.stride(0),
++                p.stride(1),
++                attn_scale,
++                req_seq_len,
++                TOPK=selection_width,
++                BLOCK_K=256,
++                num_warps=4,
++            )
++            o = torch.matmul(p.view(gc * num_heads, req_seq_len), v_fp16).view(
++                gc, num_heads, head_dim
++            )
++            out[gs:ge] = (o.float() * torch.sigmoid(output_gate_view[gs:ge].float())).to(out.dtype)
++        del sc_buf, p_buf, k_fp16, v_fp16, k_t
++
++    return out
++
++
+ def qsa_sparse_paged_attention(
+     q: torch.Tensor,
+     k_cache: torch.Tensor,
+--- a/vllm/models/qwen4_exp/nvidia/ops/qsa_indexer.py
++++ b/vllm/models/qwen4_exp/nvidia/ops/qsa_indexer.py
+@@ -13,6 +13,16 @@
+ from vllm.utils.flashinfer import has_flashinfer_topk_varlen_gvr2
+ from vllm.utils.math_utils import round_up
+
++try:
++    import _qsa_sm75_sparse
++except ImportError:
++    _qsa_sm75_sparse = None
++
++try:
++    import _qwen4_sm75_index_logits
++except ImportError:
++    _qwen4_sm75_index_logits = None
++
+ _TOPK_WORKSPACE_BYTES = 1024 * 1024
+ _DECODE_BLOCK_N = 64
+
+@@ -636,6 +646,8 @@
+     decode_query_len: int,
+     block_indices: torch.Tensor,
+     topk_backend: str = "auto",
++    *,
++    tune_sm75: bool = False,
+ ) -> None:
+     """Score and select compressed blocks for a request-major decode batch.
+
+@@ -656,39 +668,47 @@
+     assert token_topk % compress_ratio == 0
+     assert block_indices.shape == (q.shape[0], token_topk // compress_ratio)
+     assert decode_query_len > 0 and q.shape[0] % decode_query_len == 0
+-    assert q.dtype == k_cache.dtype, "Q and the compressed K cache must match"
++    sm75_fp8 = tune_sm75 and k_cache.dtype == torch.uint8 and q.dtype == torch.float16
++    assert sm75_fp8 or q.dtype == k_cache.dtype, "Q and the compressed K cache must match"
+     num_requests = q.shape[0] // decode_query_len
+     assert page_table.shape[0] == num_requests
+     assert visible_blocks.shape == (q.shape[0],)
+
+     columns = page_table.shape[1] * k_cache.shape[1]
+     logits = torch.empty((q.shape[0], columns), dtype=torch.float32, device=q.device)
+-    tiles_per_program = _decode_tiles_per_program(num_requests, columns)
+-    grid = (
+-        num_requests,
+-        triton.cdiv(columns, _DECODE_BLOCK_N * tiles_per_program),
+-    )
+-    _qsa_mqa_paged_uniform_kernel[grid](
+-        q,
+-        k_cache,
+-        page_table,
+-        visible_blocks,
+-        logits,
+-        *q.stride()[:-1],
+-        *k_cache.stride()[:2],
+-        *page_table.stride()[:-1],
+-        *logits.stride()[:-1],
+-        PAGE_SIZE=k_cache.shape[1],
+-        PAGE_TABLE_WIDTH=page_table.shape[1],
+-        NUM_HEADS=q.shape[1],
+-        HEAD_DIM=q.shape[2],
+-        DECODE_QUERY_LEN=decode_query_len,
+-        BLOCK_N=_DECODE_BLOCK_N,
+-        TILES_PER_PROG=tiles_per_program,
+-        STAGES=2,
+-        # tuned on GB300
+-        num_warps=1 if k_cache.dtype == torch.float8_e4m3fn else 2,
+-    )
++    if sm75_fp8:
++        if _qsa_sm75_sparse is None or decode_query_len > 8:
++            raise RuntimeError("SM75 FP8 indexer requires native decode of up to 8 rows")
++        _qsa_sm75_sparse.qsa_indexer_decode_fp8_sm75(
++            q, k_cache, page_table, visible_blocks, logits, decode_query_len
++        )
++    else:
++        tiles_per_program = _decode_tiles_per_program(num_requests, columns)
++        grid = (
++            num_requests,
++            triton.cdiv(columns, _DECODE_BLOCK_N * tiles_per_program),
++        )
++        _qsa_mqa_paged_uniform_kernel[grid](
++            q,
++            k_cache,
++            page_table,
++            visible_blocks,
++            logits,
++            *q.stride()[:-1],
++            *k_cache.stride()[:2],
++            *page_table.stride()[:-1],
++            *logits.stride()[:-1],
++            PAGE_SIZE=k_cache.shape[1],
++            PAGE_TABLE_WIDTH=page_table.shape[1],
++            NUM_HEADS=q.shape[1],
++            HEAD_DIM=q.shape[2],
++            DECODE_QUERY_LEN=decode_query_len,
++            BLOCK_N=_DECODE_BLOCK_N,
++            TILES_PER_PROG=tiles_per_program,
++            STAGES=2,
++            # tuned on GB300
++            num_warps=1 if k_cache.dtype == torch.float8_e4m3fn else 2,
++        )
+     _topk(
+         logits,
+         visible_blocks,
+@@ -701,6 +721,187 @@
+     )
+
+
++def _qsa_select_paged_prefill_sm75(
++    q: torch.Tensor,
++    k_cache: torch.Tensor,
++    page_table: torch.Tensor,
++    query_start_loc: torch.Tensor,
++    visible_blocks: torch.Tensor,
++    token_topk: int,
++    compress_ratio: int,
++    block_indices: torch.Tensor,
++    max_seq_len: int,
++    topk_backend: str,
++    *,
++    tune_sm75: bool = False,
++) -> None:
++    """SM75 fast path for QSA indexer prefill using cuBLAS GEMM, TP row sharding, and coalesced writes."""
++    rows = q.shape[0]
++    if rows == 0:
++        return
++    block_topk = token_topk // compress_ratio
++    neg_one = torch.full((), -1, device=q.device, dtype=torch.int32)
++    cols_arange = torch.arange(block_topk, device=q.device, dtype=torch.int32).unsqueeze(0)
++    if max_seq_len <= token_topk:
++        torch.where(cols_arange < visible_blocks.unsqueeze(1), cols_arange, neg_one, out=block_indices)
++        return
++
++    page_size = k_cache.shape[1]
++    num_heads = q.shape[1]
++    head_dim = q.shape[2]
++    max_cols = page_table.shape[1] * page_size
++    max_logits_bytes = envs.VLLM_SPARSE_INDEXER_MAX_LOGITS_MB * 1024 * 1024
++    topk_workspace = torch.empty(
++        (_TOPK_WORKSPACE_BYTES,), dtype=torch.uint8, device=q.device
++    )
++
++    from vllm.forward_context import get_forward_context
++
++    fc = get_forward_context()
++    qsl_cache = getattr(fc, "_sm75_qsa_idx_qsl_cache", None)
++    qsl_key = (
++        query_start_loc.data_ptr(),
++        query_start_loc.numel(),
++        visible_blocks.data_ptr(),
++        visible_blocks.numel(),
++        page_table.shape[0],
++    )
++    cached = qsl_cache.get(qsl_key) if qsl_cache is not None else None
++    if cached is not None:
++        req_ranges = cached
++    else:
++        qsl = query_start_loc.tolist()
++        base = qsl[0]
++        num_reqs = min(page_table.shape[0], len(qsl) - 1)
++        raw_ranges: list[tuple[int, int, int]] = []
++        max_vis_tensors: list[torch.Tensor] = []
++        for req_idx in range(num_reqs):
++            r0 = qsl[req_idx] - base
++            r1 = qsl[req_idx + 1] - base
++            if r0 >= r1:
++                continue
++            raw_ranges.append((req_idx, r0, r1))
++            max_vis_tensors.append(visible_blocks[r0:r1].max())
++        max_vis_vals = (
++            torch.stack(max_vis_tensors).tolist() if max_vis_tensors else []
++        )
++        req_ranges = [
++            (req_idx, r0, r1, int(mv))
++            for (req_idx, r0, r1), mv in zip(raw_ranges, max_vis_vals)
++        ]
++        if qsl_cache is None:
++            qsl_cache = {}
++            try:
++                setattr(fc, "_sm75_qsa_idx_qsl_cache", qsl_cache)
++            except Exception:
++                qsl_cache = None
++        if qsl_cache is not None:
++            qsl_cache[qsl_key] = req_ranges
++
++    tp_group = None
++    if tune_sm75 and num_heads == 4 and head_dim == 128:
++        from vllm.distributed.parallel_state import get_tp_group
++
++        cand = get_tp_group()
++        if cand.world_size in (2, 4):
++            tp_group = cand
++
++    for req_idx, r0, r1, req_max_vis in req_ranges:
++        req_vis = visible_blocks[r0:r1]
++        if req_max_vis <= block_topk:
++            torch.where(
++                cols_arange < req_vis.unsqueeze(1),
++                cols_arange,
++                neg_one,
++                out=block_indices[r0:r1],
++            )
++            continue
++
++        req_rows = r1 - r0
++        shard_start = r0
++        shard_end = r1
++        sharded = False
++        if (
++            tp_group is not None
++            and req_rows >= 256
++            and req_rows % tp_group.world_size == 0
++            and req_max_vis >= 2048
++        ):
++            shard_rows = req_rows // tp_group.world_size
++            shard_start = r0 + tp_group.rank_in_group * shard_rows
++            shard_end = shard_start + shard_rows
++            sharded = True
++
++        if k_cache.dtype == torch.uint8:
++            k_req = torch.empty((req_max_vis, head_dim), dtype=torch.float16, device=q.device)
++            _qsa_sm75_sparse.qsa_indexer_gather_fp8_to_fp16_sm75(
++                k_cache, page_table, k_req, req_idx, req_max_vis
++            )
++        else:
++            n_pages = (req_max_vis + page_size - 1) // page_size
++            pages = page_table[req_idx, :n_pages].long().clamp(0, k_cache.shape[0] - 1)
++            k_req = k_cache[pages].reshape(-1, head_dim)[:req_max_vis].contiguous()
++        logits_w = min(max(64, round_up(req_max_vis, 64)), max_cols)
++        # Wave 8's cuBLAS route can change rounding on other GEMM shapes.
++        # Match only the full TP2 chunks checked at its 32 MiB budget.
++        use_mma = (
++            _qwen4_sm75_index_logits is not None
++            and sharded
++            and tp_group.world_size == 2
++            and req_rows == 4032
++            and compress_ratio == 4
++            and max_logits_bytes == 32 * 1024 * 1024
++            and 3024 <= req_max_vis <= 262080
++            and req_max_vis % 1008 == 0
++            and logits_w == round_up(req_max_vis, 64)
++            and q.is_contiguous()
++            and k_req.is_contiguous()
++            and q.data_ptr() % 16 == 0
++            and k_req.data_ptr() % 16 == 0
++        )
++        if use_mma:
++            # Only FP32 logits occupy the buffer. Pack whole 32-row CTA tiles.
++            rows_per_chunk = min(960, max_logits_bytes // (logits_w * 4 * 32) * 32)
++        else:
++            rows_per_chunk = max(1, min(256, max_logits_bytes // (logits_w * 12)))
++        logits_buf = q.new_empty(
++            (min(rows_per_chunk, shard_end - shard_start), logits_w),
++            dtype=torch.float32,
++        )
++        if logits_w > req_max_vis:
++            logits_buf[:, req_max_vis:].fill_(-float("inf"))
++
++        k_req_t = k_req.transpose(0, 1)
++        for cs in range(shard_start, shard_end, rows_per_chunk):
++            ce = min(cs + rows_per_chunk, shard_end)
++            c = ce - cs
++            logits_chunk = logits_buf[:c]
++            if use_mma:
++                _qwen4_sm75_index_logits.index_logits(q[cs:ce], k_req, logits_chunk)
++            else:
++                scores = torch.matmul(
++                    q[cs:ce].reshape(c * num_heads, head_dim), k_req_t
++                )
++                logits_chunk[:, :req_max_vis] = (
++                    torch.relu(scores).view(c, num_heads, req_max_vis).sum(dim=1, dtype=torch.float32)
++                )
++                del scores
++            _topk(
++                logits_chunk,
++                visible_blocks[cs:ce],
++                token_topk,
++                compress_ratio,
++                block_indices[cs:ce],
++                topk_workspace,
++                topk_backend,
++                True,
++            )
++        if sharded:
++            local_indices = block_indices[shard_start:shard_end]
++            block_indices[r0:r1].copy_(tp_group.all_gather(local_indices, dim=0))
++        del logits_buf, k_req, k_req_t
++
++
+ def qsa_select_paged_prefill(
+     q: torch.Tensor,
+     k_cache: torch.Tensor,
+@@ -713,6 +914,8 @@
+     block_indices: torch.Tensor,
+     max_seq_len: int,
+     topk_backend: str = "auto",
++    *,
++    tune_sm75: bool = False,
+ ) -> None:
+     """Score and select compressed prefill blocks in bounded chunks.
+
+@@ -734,7 +937,33 @@
+     """
+     assert token_topk % compress_ratio == 0
+     assert block_indices.shape == (q.shape[0], token_topk // compress_ratio)
+-    assert q.dtype == k_cache.dtype, "Q and the compressed K cache must match"
++    sm75_fp8_idx = (
++        current_platform.get_device_capability() == (7, 5)
++        and q.dtype == torch.float16
++        and k_cache.dtype == torch.uint8
++    )
++    if not sm75_fp8_idx:
++        assert q.dtype == k_cache.dtype, "Q and the compressed K cache must match"
++    if (
++        current_platform.get_device_capability() == (7, 5)
++        and q.dtype == torch.float16
++        and k_cache.dtype in (torch.float16, torch.uint8)
++        and not torch.cuda.is_current_stream_capturing()
++    ):
++        _qsa_select_paged_prefill_sm75(
++            q=q,
++            k_cache=k_cache,
++            page_table=page_table,
++            query_start_loc=query_start_loc,
++            visible_blocks=visible_blocks,
++            token_topk=token_topk,
++            compress_ratio=compress_ratio,
++            block_indices=block_indices,
++            max_seq_len=max_seq_len,
++            topk_backend=topk_backend,
++            tune_sm75=tune_sm75,
++        )
++        return
+     rows = q.shape[0]
+     logits_width = qsa_prefill_logits_width(
+         max_seq_len, compress_ratio, page_table.shape[1] * k_cache.shape[1]
+--- a/vllm/model_executor/warmup/qwen4_exp_qsa_warmup.py
++++ b/vllm/model_executor/warmup/qwen4_exp_qsa_warmup.py
+@@ -32,6 +32,10 @@
+     if indexer is None or owner is None:
+         return
+
++    if owner.sm75_q4bms and indexer.indexer_fp8_sm75:
++        # Neither of the Triton specializations below handles these byte layouts.
++        return
++
+     runner = worker.model_runner
+
+     def block_table_for(prefix: str) -> torch.Tensor:
+@@ -89,6 +93,9 @@
+             prefill_width,
+         )
+
++    if owner.sm75_q4bms:
++        return
++
+     from vllm.models.qwen4_exp.nvidia.ops.qsa import (
+         warmup_qsa_sparse_paged_attention,
+     )
+--- a/vllm/platforms/interface.py
++++ b/vllm/platforms/interface.py
+@@ -1015,7 +1015,19 @@
+         kv_quant_mode = get_kv_quant_mode(cache_config.cache_dtype)
+
+         # Compute attention page size for 1 token
+-        if model_config.use_mla:
++        config = model_config.hf_text_config
++        sm75_q4bms = (
++            os.environ.get("VLLM_QWEN4_Q4BMS_KV") == "1"
++            and cls._enum == PlatformEnum.CUDA
++            and cls.get_device_capability() == (7, 5)
++            and getattr(config, "model_type", None) in ("qwen4_exp_text", "qwen4_moe_text")
++            and model_config.get_head_size() == 256
++            and model_config.dtype == torch.float16
++        )
++        if sm75_q4bms:
++            # DFlash2 SWA has a separate KV group. Align GDN to the packed QSA page.
++            attn_page_size_1_token = 288 * model_config.get_num_kv_heads(parallel_config)
++        elif model_config.use_mla:
+             from vllm.v1.attention.ops.mxfp4_mla import row_bytes as mxfp4_row_bytes
+             from vllm.v1.kv_cache_interface import DS_MLA_STATE_CONTENT_BYTES
+
+@@ -1201,6 +1213,12 @@
+                 attn_block_size, backend_block_alignment
+             )
+
++        if sm75_q4bms:
++            ratio = config.indexer_compress_ratio
++            ring_size = ratio * cdiv(ratio + vllm_config.num_speculative_tokens, ratio)
++            alignment = lcm(backend_block_alignment, kernel_block_alignment_size, ring_size)
++            attn_block_size = alignment * cdiv(attn_block_size, alignment)
++
+         if cache_config.block_size < attn_block_size:
+             cache_config.block_size = attn_block_size
+             logger.info(
