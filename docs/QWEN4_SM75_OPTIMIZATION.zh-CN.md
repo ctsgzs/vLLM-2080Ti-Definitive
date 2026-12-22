@@ -261,3 +261,34 @@ docker run --rm --network none --gpus "device=$TEST_GPU" \
 八对请求全部提速。两张卡分别用独立随机种子扫描 260 个完整片宽度，含填充的 FP32 分数逐位相同。24 份实采输入的 Top-K 入选分数均与独立排序一致。同分项的索引和顺序在原版自比时也会变化。四对 34K 返回文本相同，四对 113K 生成的 Python 文本不同。两版均正确召回全部标记，八段代码均通过生成的测试并从原始日志提取正确标记。
 
 另用不带对照开关的 Wave 9 镜像复测，34K 和 113K 分别为 7,345 和 6,962 tok/s。长短混合请求、前缀缓存复用、工具调用与严格 JSON Schema 测试通过。999,897 token 冷请求为 5,216 tok/s，TTFT 191.68 秒。此前[同日对照](../README.zh-CN.md)用相同输入和配置运行 Wave 8 + #5，得到 3,982 tok/s 和 251.10 秒。两版各跑一次，观测差异为 +31.0%。两版均正确找回三个标记，也均因 Markdown 围栏未通过该题的裸 JSON 校验。未观察到解码提速。
+
+## Wave 13 实验镜像
+
+从 Wave 9 构建，单卡测试需要一张空闲的 SM75 显卡。以下两个选项互相独立，默认均关闭。
+
+```bash
+docker build --network=none -f docker/sm75/qwen4/wave13/Dockerfile \
+  --build-arg BASE_IMAGE=vllm-local:wave9 -t vllm-local:wave13 .
+for test in hc_prepack dflash2_depth; do
+  docker run --rm --network none --gpus "device=$TEST_GPU" \
+    -e SM75_HC_FUSE=1 -v "$PWD/tests/standalone_tests:/tests:ro" \
+    --entrypoint python3 vllm-local:wave13 "/tests/test_sm75_${test}.py"
+done
+```
+
+按 Wave 9 的启动步骤换用 `IMAGE=vllm-local:wave13` 和独立 SSD 缓存目录。调用 `tools/qwen4-sm75/start_qwen4_w4a16_disk_kv.sh` 时设置 `MAX_NUM_SEQS=1`、`DFLASH2_DRAFT_TOKENS=7`，用环境变量传入以下开关。取消设置或切回 Wave 9 即可回退。
+
+* `SM75_HC_PREFILL_PREPACK=1` 配合 `SM75_HC_FUSE=1`，参考 [Shale 的 FP16 投影权重复用](https://github.com/2954-ly/shale/tree/4794367988d74a29389d075eda0f5c6aa85a8fe5)，在加载时打包超连接上投影权重。每个符合条件的投影每卡多占 4 MiB，该模型共 80 个，每卡合计 320 MiB，需相应预留 KV 空间。4,032 和 2,016 行路径复用原 Wave 8 布局。解码仍读取 FP8。
+* `SM75_DFLASH2_DEPTH=1` 配合 `SM75_MOE_ROUTER_FUSE=1`，将 [H-vLLM HybridSpec](https://github.com/HHD-Qixuan/H-vLLM/blob/1738137340acbbde22f33fd0d8250018a37c8781/docker/sm75/qwen4/hvllm/hybrid_spec.py) 适配到双 SM75 的 Qwen4 FP16 计算路径。使用贪心 DFlash2 和标准拒绝采样。仅温度为零、单请求 K7 完整图回放时两卡采用同一动态深度。图仍计算八行，尾部无效行复用首行的专家选择，减少需要读取的不同专家数。拒绝采样屏蔽无效提议，保留最后一个有效的目标预测。其他步骤保持完整深度。主模型词表和草稿权重不变。
+
+深度根据 DFlash2 未缩放的 Top16 分数计算，沿用 H 的后续接纳先验 0.80。逻辑函数参数和每轮成本只针对本次实验，来自 4K 中文技术和代码题的 6,519 个计时验证步骤，其中完整深度提供了 983 个可观测的条件接纳结果。对 M 从 2 到 8 的每种固定深度，在各题上取单轮 GPU 各阶段时间之和的中位数，再平均两题的中位数，得到 12.28～13.55 毫秒。更换草稿、量化或 GPU 后收益可能变化。
+
+### Wave 13 实测
+
+隔离实机使用两张 22 GiB RTX 2080 Ti，NVLink 互连，每卡限功耗 250 W。主模型为 Qwen4-35B-A3B 的 v33 DPO 微调版（W4A16 专家、W8 稠密层、FP8 输出头），TP2、Q4-BMS KV、FP8 索引、NF4-g32 PLE，使用 FP16 的 DFlash2-Agent K7。贪心、温度 0、关闭思考、单请求，每次更换缓存盐，批处理上限 4,096 token。对应的 Wave 9 选项为 `SM75_HC_SP=1`、`Q4BMS_KV=1`、`INDEXER_FP8=1`。
+
+* 同进程切换预打包，五对请求的首块正文等待时间均下降。三次 32,790 token 代码题中位数从 4.476 降至 4.418 秒。34,020 和 115,818 token 检索分别从 4.644 降至 4.593 秒、从 16.679 降至 16.546 秒。各次检索均正确返回三条标记。开启预打包后，实机原来的 `GPU_MEM_UTIL=0.77` 只容纳 1,024,128 个 KV token。隔离测试用 `GPU_MEM_UTIL=0.79` 跑 1,048,576 上限。启动时应核对实际 KV 容量。
+* 另一次交错实验使用 47 组本地测试题，每组两个窗口。单独启用校准动态验证，综合解码从 145.50 升至 150.53 tok/s（+3.46%，按题组配对重采样 5,000 次，95% 区间 +1.69% 至 +5.25%）。每个窗口最多生成 64 token。每条输出减一个 token 后求和，除以首尾 token 时间差之和。每个窗口前后检查 PLE 驻留。原路径重复运行仅 17/94 条输出 ID 序列完全相同，这组测速无法证明答案质量或逐位等价。
+* 按 0.79 分别启动只启用预打包的诊断实例和双开最终镜像，同样的 94 个窗口分别为 143.17 和 147.43 tok/s（+2.98%）。仅保留两次运行中两个窗口前后 PLE 均完整驻留的 39 个题组，分别为 145.56 和 149.41 tok/s（+2.64%）。运行先后和系统波动仍会影响结果。
+* 固定 512 输出测速（4K 中文技术、4K 代码和 32K 代码各跑三次），Wave 9 复测、只开预打包的诊断实例和双开最终镜像分别为 232.11、245.96 和 242.67 tok/s。双开在 32K 代码题上落后于诊断实例（302.44 对 319.56 tok/s）。预打包只改变预填，不能把跨进程解码差异归因于预打包。建议用实际负载分别评估两个开关。
+* 双开镜像在 0.79 下报告的 KV 容量为 1,149,267 token。冷输入 999,897 token 的档案题正确返回全部三条标记，且为裸 JSON。首块正文等待 189.49 秒（输入 5,277 tok/s，Wave 9 为 190.76 秒），各跑一次不足以证明提速。自动选择工具及模拟结果回传、严格 JSON Schema、前缀复用、温度从 0.7 切回贪心均通过。12 道不限输出长度的题均自然结束，Python 与日志提取测试通过。一篇故事的末句漏了指定词，未约束格式的 JSON 题带 Markdown 围栏。本镜像保留为实验选项。
