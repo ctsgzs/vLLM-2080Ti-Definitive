@@ -5,6 +5,21 @@ Language: English | [简体中文](README.zh-CN.md)
 
 ## 🏆 Dual RTX 2080 Ti (2018 Turing SM75) × Qwen4-35B-A3B Headline Results (`ctsgzs` Fork)
 
+### Wave 17 · Faster cold prefill on Potatoko v35
+
+**A cold 999,897-token archive returned its first visible text in 156.79 seconds, down from 191.76 seconds on Wave 16.** Both responses recovered all three markers as valid JSON. Each image ran this case once. Wave 17 delivered all 60 output tokens in one event.
+
+| Workload | Input tokens | Runs per image | Wave 16 | Wave 17 | Prefill gain |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Python review | 32,790 | 3 | 7,363.5 | **8,421.8** | +14.37% |
+| Log retrieval | 34,020 | 2 | 7,405.4 | **8,421.4** | +13.72% |
+| Log retrieval | 115,818 | 1 | 7,001.3 | **7,969.8** | +13.83% |
+| Archive | 999,897 | 1 | 5,214.2 | **6,377.4** | +22.31% |
+
+Median input tok/s through first nonempty streamed content, with a fresh cache salt and zero cached tokens per request. Both images used dual 22 GiB RTX 2080 Ti GPUs at 250 W each, NVLink TP2, vLLM 0.35.0, v35 W4A16 with FP8 dense weights, locked NF4-g32 PLE, Q4-BMS KV, FP8 indexing and v35 DFlash2 K7. MTP and thinking were off, temperature was zero.
+
+Aggregate decode across nine fixed 512-token responses went from 254.0 to **258.8 tok/s**. Wave 17 keeps four slots and a 1,048,576-token request limit. Extra projection copies reduce shared GPU KV capacity from 1.98M to 1.49M tokens. The prefill options are opt-in and can change outputs. [Build, trade-offs and reproduction](docs/QWEN4_SM75_OPTIMIZATION.md#wave-17-experimental-prefill-on-v35).
+
 ### Wave 9 · Fused QSA index scoring at 250 W per GPU
 
 **Time to first text fell from 251.10 s to 191.68 s on a cold 999,897-token request, saving 59.41 s.** In one run per image on the same day, prefill rose from 3,982 to **5,216 tok/s** (+31.0%). Both responses recovered all three markers. Both failed the raw JSON check because they included Markdown fences.
