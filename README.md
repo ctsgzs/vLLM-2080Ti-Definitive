@@ -5,6 +5,29 @@ Language: English | [简体中文](README.zh-CN.md)
 
 ## 🏆 Dual RTX 2080 Ti (2018 Turing SM75) × Qwen4-35B-A3B Headline Results (`ctsgzs` Fork)
 
+### Wave 20 · Potatoko v35 in service
+
+**On Shale’s public LRU + TTL prompt, pooled decode rose from 371.79 to 391.55 tok/s (+5.32%) across six seeds.** Mean time per speculative step fell from 13.45 to 13.04 ms. Output per step rose from 4.999 to 5.104 tokens. Including six additional runs, Wave 20 peaked at 417.97 tok/s and reached 400 in 2 of 12 runs.
+
+| Task, temperature | Requests | Wave 19 tok/s | Wave 20 tok/s | Change |
+|---|---:|---:|---:|---:|
+| LRU 18–23, 0.7 | 6 | 371.79 | 391.55 | +5.32% |
+| ↳ 18–20 | 3 | 382.82 | 396.81 | +3.65% |
+| ↳ 21–23 | 3 | 360.60 | 385.11 | +6.80% |
+| Mixed, 0 | 12 | 244.64 | 255.78 | +4.55% |
+| ↳ Chinese, 0 | 6 | 169.25 | 181.28 | +7.11% |
+| ↳ Python, 0 | 2 | 402.80 | 397.83 | -1.23% |
+| Mixed, 0.7 | 12 | 246.00 | 254.10 | +3.29% |
+| ↳ Chinese, 0.7 | 6 | 171.44 | 172.09 | +0.38% |
+| ↳ Python, 0.7 | 2 | 375.82 | 379.77 | +1.05% |
+| Fixed, 0 | 9 | 281.33 | 280.22 | -0.40% |
+
+We retested Wave 19 and Wave 20 in isolation on two 22 GiB RTX 2080 Ti GPUs at 250 W each, NVLink TP2, vLLM 0.35.0, v35 W4A16, FP8 dense weights, locked NF4-g32 PLE, Q4-BMS KV, FP8 indexing and v35 DFlash2 K7. MTP and thinking were off. Each image served 41 serial requests with zero cache hits after two warmups. Decode divides total output tokens minus one per response by total time from first to last nonempty content. Indented rows are subsets. Only the nine fixed cases forced 512 output tokens.
+
+The first Wave 20 LRU request waited 7.581 s for first content as Triton compiled a one-row sampler. Including the wait for first content, end-to-end throughput on the six seeds fell from 366.89 to 354.79 tok/s. A separate cold 999,897-token retrieval returned all three markers.
+
+**Deployment check, 2026-12-23.** The fork’s v35 server enabled both `SM75_DFLASH2_W8_PROJ=1` and `SM75_DFLASH2_DEPTH_V35=1`. The extra draft weights use 142.75 MiB per GPU. Four slots share 1,447,868 GPU KV tokens with a 1,048,576-token limit per request. After kernel warmup, one uncached gateway run of the same LRU prompt (seed 18) reached first content in 0.160 s and decoded at 391.74 tok/s. This check is separate from the table. [Build, sampling settings and full results](https://github.com/ctsgzs/vLLM-2080Ti-Definitive/blob/0d92d42cd280c338c31997cd7ebdde80331a8ed3/docs/QWEN4_SM75_OPTIMIZATION.md#wave-20-experimental-verification-and-drafting-on-v35).
+
 ### Wave 19 · Potatoko v35 single-stream decode
 
 **The 12-task mix rose from 238.67 to 253.77 tok/s at temperature zero and from 232.01 to 242.01 at 0.7.** On Shale’s public LRU + TTL prompt, time per speculative step fell from 14.06 to 13.52 ms. The three Wave 19 runs reached 384.75, 364.16 and 361.62 tok/s. None sustained 400.
