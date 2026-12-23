@@ -5,6 +5,25 @@ Language: English | [简体中文](README.zh-CN.md)
 
 ## 🏆 Dual RTX 2080 Ti (2018 Turing SM75) × Qwen4-35B-A3B Headline Results (`ctsgzs` Fork)
 
+### Wave 19 · Potatoko v35 single-stream decode
+
+**The 12-task mix rose from 238.67 to 253.77 tok/s at temperature zero and from 232.01 to 242.01 at 0.7.** On Shale’s public LRU + TTL prompt, time per speculative step fell from 14.06 to 13.52 ms. The three Wave 19 runs reached 384.75, 364.16 and 361.62 tok/s. None sustained 400.
+
+| Task, temperature | n | Wave 18 tok/s | Wave 19 tok/s | Change |
+|---|---:|---:|---:|---:|
+| LRU + TTL, 0.7 | 3 | 356.56 | 370.42 | +3.89% |
+| Mixed, 0 | 12 | 238.67 | 253.77 | +6.33% |
+| ↳ Chinese, 0 | 6 | 164.88 | 178.26 | +8.11% |
+| ↳ Python, 0 | 2 | 398.92 | 428.99 | +7.54% |
+| Mixed, 0.7 | 12 | 232.01 | 242.01 | +4.31% |
+| ↳ Chinese, 0.7 | 6 | 155.06 | 161.42 | +4.10% |
+| ↳ Python, 0.7 | 2 | 362.20 | 399.94 | +10.42% |
+| Fixed, 0 | 9 | 257.10 | 279.50 | +8.71% |
+
+The mix includes the Chinese and Python subsets. Each image served 38 serial requests with zero cache hits after two warmups. Decode uses total completion tokens minus one per response divided by total first-to-last content time. The nine fixed cases forced 512 tokens each. Both runs used two 22 GiB RTX 2080 Ti GPUs at 250 W each, NVLink TP2, vLLM 0.35.0, v35 W4A16, FP8 dense weights, locked NF4-g32 PLE, Q4-BMS KV, FP8 indexing and v35 DFlash2 K7. MTP and thinking were off.
+
+Wave 19 combines stream-ordered PLE gathering with an eight-row hyper-connection kernel. On a cold 999,897-token archive it returned all three markers, with first content at 145.99 s. Output varied. One generated LRU test block per image had a syntax error. [Build, sampling settings and full results](docs/QWEN4_SM75_OPTIMIZATION.md#wave-19-experimental-decode-on-v35).
+
 ### Wave 18 · Potatoko v35 long-context prefill
 
 **First visible text on a cold 999,897-token archive arrived in 143.09 s, down from 156.79 s on Wave 17.** Both runs recovered all three markers as valid JSON. Each image ran the archive once. The largest relative gain was **+10.17%** on the 115,818-token log.
