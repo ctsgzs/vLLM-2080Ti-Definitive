@@ -807,3 +807,125 @@ python3 "$t/test_sm75_qsa_prefill.py"
 python3 "$t/test_sm75_moe_down.py"
 python3 "$t/test_sm75_gdn_prefill.py"
 ```
+
+## Wave 19 experimental decode on v35
+
+Use the Wave 18 stack and switches above. For this experiment the host
+keeper locked the entire 10.73 GiB NF4-g32 PLE file before testing. Check
+that residency first. The image does not lock pages or detect a cold file.
+Keep the old readahead settings for a pageable table.
+
+```bash
+docker build --network=none -f docker/sm75/qwen4/wave19/Dockerfile -t vllm-local:qwen4-w19a .
+export IMAGE=vllm-local:qwen4-w19a SM75_HC_FUSE=1
+export SM75_PLE_AUX_STREAM=1 SM75_PLE_READAHEAD=0 SM75_PLE_ASYNC=1
+```
+
+**When reusing the 0.35.0 launch command, replace its inline
+`SM75_PLE_READAHEAD=1` with `SM75_PLE_READAHEAD=0`.** Inline assignments
+override exports. After the first eligible decode step, check the log
+for `SM75 stream-ordered NF4 PLE gather active`.
+
+* With `SM75_PLE_ASYNC=1`, one SM75 NF4 embedding with pinned staging
+  can enqueue the eight-row ID copy, CPU gather and return copy on the
+  model stream. This lets the host submit the verifier without waiting
+  for the IDs. The callback only reads the table and fills the pinned
+  buffer. Other row counts, graph capture, disabled auxiliary staging or
+  enabled readahead retain the old path. The new switch defaults off.
+* The Wave 19 image specializes the fused hyper-connection down projection
+  for eight contiguous rows, width 8,192 and rank 256. It changes the
+  layout of intermediate sums and keeps the order of additions. Other
+  shapes retain the Wave 18 kernel. Select the Wave 18 image and its
+  original switches to revert both changes.
+
+### Measurements
+
+With the keeper active, disabling per-row readahead reduced streamed
+decode time per speculative step from 13.021 to 12.663 ms at temperature
+zero and from 13.444 to 13.063 ms at 0.7. In a second paired run without
+readahead, a prototype of the stream-ordered gather reduced it from
+12.793 to 12.278 ms at temperature zero. These were separate forward
+and reverse trials with 8, 6 and 8 requests per setting, respectively.
+In 10 alternating pairs, the median CUDA time for 81 down projections
+fell from 0.862 to 0.808 ms. That timing covers just the kernel.
+
+For the full comparison, Wave 18 ran first, then Wave 19, each in a
+fresh container with its own disk cache. Both used two 22 GiB RTX 2080 Ti
+GPUs at 250 W each, NVLink TP2, vLLM 0.35.0, v35 W4A16 with FP8 dense
+weights, v35 DFlash2 K7, MTP off, Q4-BMS KV, FP8 index, locked PLE and
+four slots sharing 1,493,005 GPU KV tokens. Each served the same 38
+serial streaming requests after two warmups. Thinking was off, every
+request had a fresh salt and zero cached tokens. Decode divides total
+completion tokens minus one per response by total time from first to
+last nonempty content. Milliseconds per step use that same time divided
+by the number of speculative steps. Output lengths and text varied,
+including between repeated baseline calls.
+
+The [Shale LRU + TTL example](https://github.com/2954-ly/shale/blob/4794367988d74a29389d075eda0f5c6aa85a8fe5/BENCHMARK_REPRO_GUIDE.md#L103-L123)
+used one user message at temperature 0.7, top-p 0.9, top-k 20 and
+presence penalty 0.4, with seeds 18, 19 and 20. This measures v35 on
+the public prompt. Shale's aggregate uses a different workload.
+The 12 mixed tasks cover six Chinese prompts, two Python tasks, JSON,
+counting and two log tasks. The sampling run used the same settings
+with top-k disabled and seed 18. Only the nine fixed-length Wave 17
+throughput cases ignored EOS and forced 512 output tokens.
+
+| Task, temperature | n | Wave 18 tok/s | Wave 19 tok/s | Change | ms/step 18 → 19 |
+|---|---:|---:|---:|---:|---:|
+| LRU + TTL, 0.7 | 3 | 356.56 | 370.42 | +3.89% | 14.06 → 13.52 |
+| Mixed, 0 | 12 | 238.67 | 253.77 | +6.33% | 12.39 → 11.70 |
+| ↳ Chinese, 0 | 6 | 164.88 | 178.26 | +8.11% | 12.03 → 11.38 |
+| ↳ Python, 0 | 2 | 398.92 | 428.99 | +7.54% | 13.14 → 12.18 |
+| Mixed, 0.7 | 12 | 232.01 | 242.01 | +4.31% | 13.20 → 12.54 |
+| ↳ Chinese, 0.7 | 6 | 155.06 | 161.42 | +4.10% | 12.99 → 12.36 |
+| ↳ Python, 0.7 | 2 | 362.20 | 399.94 | +10.42% | 13.32 → 12.68 |
+| Fixed, 0 | 9 | 257.10 | 279.50 | +8.71% | 13.59 → 12.80 |
+
+LRU decode by seed was 344.60 / 350.40 / 375.29 → 384.75 / 364.16 /
+361.62 tok/s. Pooled end-to-end throughput including prefill rose from
+351.57 to 364.42 tok/s. Tokens per step were 5.014 → 5.007. Sustaining
+400 tok/s at that yield would require about 12.52 ms per step. No run
+reached 400 on this prompt. All six implementation blocks compiled.
+One generated test block per image had a syntax error in the class
+name. Neither speed nor compilation establishes full answer quality.
+
+Both host keepers reported successful page locking and later refaults.
+A residency sample between two fixed cases on Wave 19 was 7.9 MiB
+short of full. All nine cases are included above. Omitting the same
+two cases on both sides gives 241.79 → 266.12 tok/s. Cold retrieval
+returned every tag at 34,020 and 115,818 input tokens. Prompt tokens
+per second to first content were 8,719 → 8,732 and 8,689 → 8,678
+respectively, one observation per size and image.
+
+In a separate repeat with full file residency at each request boundary,
+the two affected cases together reached 347.61 tok/s on Wave 19 versus
+339.21 on the first run. The repeat is excluded from the table.
+
+The Wave 19 image passed four concurrent retrievals, tool calls and
+result replay, image recognition and strict JSON. A separate cold
+999,897-token archive returned all three markers in 146.26 s, with
+first content at 145.99 s. After a GPU prefix reset the 34,020-token
+request hit 32,256 cached tokens and accessed 13 disk KV files.
+The limit remains 1,048,576 tokens for one request.
+
+### Trials kept out of the image
+
+* We swept one to seven draft tokens on 4K code and Chinese prompts
+  and refit verification costs and confidence on v35. At temperature
+  0.7 this cut step time from 12.924 to 12.448 ms on six paired tests
+  but reduced tokens per step from 3.621 to 3.454. Decode fell from
+  280.1 to 277.5 tok/s. Two LRU seeds improved from 368.4 to 377.1.
+  Probabilistic proposals with rejection sampling reached 261.8 and
+  361.3 tok/s on the same two sets. These separate pilot runs used
+  the gather prototype. The shipped verifier, sampler and draft policy
+  remain unchanged.
+* With six Chinese prompts held out, the first greedy target token
+  appeared among the 16 candidates at 989 of 1,253 positions using
+  the W8 head and 993 using the full head on the same hidden states.
+  Selection raised W8 first-choice hits from 572 to 596. Five lightweight
+  rerankers fitted on six separate synthetic prompts reached 595–599
+  on replay. This does not establish a decode gain.
+
+Run `python3 tests/standalone_tests/test_sm75_wave19.py` in the image
+on one idle SM75 GPU to compare the two kernel paths during graph
+replay and the gathered bytes across consecutive and fallback steps.
