@@ -1,0 +1,105 @@
+--- a/qwen4_sm75_decode.cu
++++ b/qwen4_sm75_decode.cu
+@@ -107,7 +107,8 @@
+ // ============================================================================
+
+ constexpr int kGdnKD = 128;
+-constexpr int kGdnTMax = 16;
++// The tail extension checks for a single 8-row speculative replay.
++constexpr int kGdnTMax = 8;
+ constexpr int kGdnVTiles = 8;
+ constexpr int kGdnWarps = 4;
+ constexpr int kGdnRowsPerWarp = 4;
+@@ -173,8 +174,8 @@
+   const int warp = tid >> 5;
+   const int lane = tid & 31;
+
+-  const int req = blockIdx.y / p.HV;
+-  const int hv = blockIdx.y - req * p.HV;
++  constexpr int req = 0;
++  const int hv = blockIdx.y;
+   const int gqa_ratio = p.HV / p.H;
+   const int h = hv / gqa_ratio;
+   const int v_tile = blockIdx.x;
+@@ -195,10 +196,8 @@
+     }
+   }
+
+-  const int acc = (p.is_spec && p.num_accepted != nullptr)
+-                      ? __ldg(p.num_accepted + req)
+-                      : 1;
+-  const int init_t = p.is_spec ? (acc - 1) : 0;
++  const int acc = __ldg(p.num_accepted);
++  const int init_t = acc - 1;
+   const int init_ssm_slot = __ldg(p.ssm_indices + req * p.ssm_idx_stride + init_t);
+
+   const int qk_sync_key = (req * p.H + h) & (kGdnMaxSyncHeads - 1);
+@@ -212,6 +211,27 @@
+       }
+     }
+     return;
++  }
++
++  // Read the accepted recurrent state before staging Q/K and convolution.
++  const long long slot_stride = p.ssm_slot_stride;
++  const int warp_v0 = v_base + warp * kGdnRowsPerWarp;
++  TState* ssm_ptr = reinterpret_cast<TState*>(p.ssm_state);
++  const TState* s_in_base =
++      ssm_ptr + (long long)init_ssm_slot * slot_stride +
++      ((long long)hv * kGdnKD + warp_v0) * kGdnKD;
++
++  float4 st[kGdnRowsPerWarp];
++#pragma unroll
++  for (int r = 0; r < kGdnRowsPerWarp; ++r) {
++    if constexpr (std::is_same_v<TState, float>) {
++      st[r] = __ldg(reinterpret_cast<const float4*>(s_in_base + (long long)r * kGdnKD) + lane);
++    } else {
++      const uint2 hv2 = __ldg(reinterpret_cast<const uint2*>(s_in_base + (long long)r * kGdnKD) + lane);
++      const half2 h01 = *reinterpret_cast<const half2*>(&hv2.x);
++      const half2 h23 = *reinterpret_cast<const half2*>(&hv2.y);
++      st[r] = make_float4(__low2float(h01), __high2float(h01), __low2float(h23), __high2float(h23));
++    }
+   }
+
+   __shared__ float q_smem[kGdnTMax][kGdnKD];
+@@ -238,10 +258,10 @@
+
+   if constexpr (FusedConv) {
+     const int conv_slot = __ldg(p.conv_indices + req * p.conv_idx_stride);
+-    const int conv_offset = p.is_spec ? (acc - 1) : 0;
+-    const int state_len_eff = p.conv_state_len - (p.max_query_len - T);
++    const int conv_offset = acc - 1;
++    const int state_len_eff = p.conv_state_len - (8 - T);
+     const int val_split = state_len_eff - T;
+-    const int shift = p.is_spec ? 1 : T;
++    const int shift = 1;
+     const bool valid_conv_slot = (conv_slot > 0 && conv_slot < p.num_conv_slots);
+
+     {
+@@ -406,26 +426,6 @@
+   }
+
+   __syncthreads();
+-
+-  const long long slot_stride = p.ssm_slot_stride;
+-  const int warp_v0 = v_base + warp * kGdnRowsPerWarp;
+-  TState* ssm_ptr = reinterpret_cast<TState*>(p.ssm_state);
+-  const TState* s_in_base =
+-      ssm_ptr + (long long)init_ssm_slot * slot_stride +
+-      ((long long)hv * kGdnKD + warp_v0) * kGdnKD;
+-
+-  float4 st[kGdnRowsPerWarp];
+-#pragma unroll
+-  for (int r = 0; r < kGdnRowsPerWarp; ++r) {
+-    if constexpr (std::is_same_v<TState, float>) {
+-      st[r] = __ldg(reinterpret_cast<const float4*>(s_in_base + (long long)r * kGdnKD) + lane);
+-    } else {
+-      const uint2 hv2 = __ldg(reinterpret_cast<const uint2*>(s_in_base + (long long)r * kGdnKD) + lane);
+-      const half2 h01 = *reinterpret_cast<const half2*>(&hv2.x);
+-      const half2 h23 = *reinterpret_cast<const half2*>(&hv2.y);
+-      st[r] = make_float4(__low2float(h01), __high2float(h01), __low2float(h23), __high2float(h23));
+-    }
+-  }
+
+   for (int t = 0; t < T; ++t) {
+     const float4 q4 = *reinterpret_cast<const float4*>(&q_smem[t][lane * 4]);

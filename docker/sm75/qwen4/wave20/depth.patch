@@ -1,0 +1,110 @@
+--- a/vllm/v1/worker/gpu/spec_decode/sm75_depth.py
++++ b/vllm/v1/worker/gpu/spec_decode/sm75_depth.py
+@@ -2,7 +2,7 @@
+ # Adapted from HHD-Qixuan/H-vLLM 1738137340acbbde22f33fd0d8250018a37c8781,
+ # docker/sm75/qwen4/hvllm/hybrid_spec.py, for vLLM 2080 Ti Definitive Edition
+ # (github.com/weicj), based on upstream vLLM.
+-"""Single-request greedy DFlash2 verification depth for vLLM 0.35 on SM75."""
++"""Single-request verification depth for greedy DFlash2 drafts for vLLM 0.35 on SM75."""
+
+ import os
+
+@@ -71,12 +71,65 @@
+     )
+
+
++@triton.jit
++def _choose_v35_depth(scores, step_stride, active, SAMPLED: tl.constexpr):
++    # Mean of per-prompt median step times (ms) on the Wave 19 TP2 calibration
++    # sweep. Only ratios matter. Both tables keep the same eight-row graph.
++    if SAMPLED:
++        cost = (
++            12.3918401,
++            12.7527681,
++            12.9388320,
++            13.2958959,
++            13.5633440,
++            13.8675680,
++            14.0670758,
++        )
++    else:
++        cost = (
++            11.9701840,
++            12.3011759,
++            12.5815918,
++            12.8760880,
++            13.1548159,
++            13.5027356,
++            13.7715282,
++        )
++    offsets = tl.arange(0, 16)
++    survival = tl.full((), 1.0, tl.float32)
++    expected = tl.full((), 1.0, tl.float32)
++    depth = tl.full((), 2, tl.int32)
++    best_tokens = tl.full((), 0.0, tl.float32)
++    best_cost = tl.full((), 1.0, tl.float32)
++    for k in tl.static_range(7):
++        values = tl.load(scores + k * step_stride + offsets)
++        peak = tl.max(values, axis=0)
++        other = (offsets != tl.argmax(values, axis=0)) & (peak > -float("inf"))
++        diffs = tl.where(other, values - peak, -float("inf"))
++        gap = tl.minimum(-tl.max(diffs, axis=0), 12.0)
++        mass = tl.sum(tl.exp(diffs), axis=0)
++        odds = tl.minimum(-tl.log(tl.maximum(mass, 1e-18)), 12.0)
++        # Conditional acceptance fit on 17,176 exposed positions. These
++        # coefficients predict work only. Never modify rejection probabilities.
++        z = -0.07044336 + 1.41315629 * odds + 0.03957049 * k - 0.52127434 * gap
++        survival *= 1.0 / (1.0 + tl.exp(-z))
++        expected += survival
++        # All seven score vectors already exist. Compare the expected tokens
++        # per millisecond for every prefix, including the target bonus token.
++        better = expected * best_cost > best_tokens * cost[k]
++        depth = tl.where(better, k + 2, depth)
++        best_cost = tl.where(better, cost[k], best_cost)
++        best_tokens = tl.where(better, expected, best_tokens)
++    tl.store(active, depth)
++
++
+ class _Depth:
+     """One fixed address shared by this runner's captured router and verifier."""
+
+     def __init__(self, runner):
+         # The sampler writes scores by batch row, not by request slot.
+         self.scores = runner.speculator.candidate_sampler.scores[:1]
++        self.v35 = os.getenv("SM75_DFLASH2_DEPTH_V35") == "1"
+         self.temperature = runner.sampler.sampling_states.temperature
+         self.active = torch.full((1,), 8, dtype=torch.int32, device=runner.device)
+         self.ready_for = None
+@@ -92,9 +145,21 @@
+             and not batch.has_structured_output_reqs
+             and batch.num_draft_tokens == 7
+             and previous == batch.req_ids[0]
+-            and self.temperature.np[batch.idx_mapping_np[0]] == 0
+         ):
+-            choose_depth(self.scores, self.active)
++            temp = self.temperature.np[batch.idx_mapping_np[0]]
++            if self.v35:
++                _choose_v35_depth[(1,)](
++                    self.scores,
++                    self.scores.stride(1),
++                    self.active,
++                    bool(temp > 0),
++                    num_warps=1,
++                )
++            elif temp == 0:
++                choose_depth(self.scores, self.active)
++            else:
++                self.active.fill_(8)
++                return
+             # Both TP ranks must agree on which expert rows may be elided.
+             get_tp_group().broadcast(self.active)
+             logger.info_once("SM75 DFlash2 dynamic verification active on K7 replay")
+@@ -103,7 +168,7 @@
+
+
+ def install_depth(runner):
+-    """Only the measured SM75 Qwen4 single-stream greedy route is eligible."""
++    """Only the measured SM75 Qwen4 single-stream greedy drafter is eligible."""
+     from vllm.model_executor.layers.fused_moe.runner.moe_runner import MoERunner
+     from vllm.v1.worker.gpu.spec_decode.dflash2.speculator import DFlash2Speculator
+     from vllm.v1.worker.gpu.spec_decode.rejection_sampler import RejectionSampler

@@ -1,0 +1,20 @@
+--- a/vllm/v1/worker/gpu/spec_decode/sm75_draft_w8.py
++++ b/vllm/v1/worker/gpu/spec_decode/sm75_draft_w8.py
+@@ -4,6 +4,7 @@
+ # vLLM 2080 Ti Definitive Edition (github.com/weicj), based on upstream vLLM.
+ """SM75 DFlash2 W8 candidate head. Target verification keeps its full vocabulary."""
+
++import os
+ from pathlib import Path
+
+ import torch
+@@ -151,5 +152,9 @@
+         logger.warning("SM75 DFlash2 W8 requires an FP8 head with channel scales")
+         return False
+     s.model.compute_candidates = W8Head(s.model, ids, *shard)
++    if os.getenv("SM75_DFLASH2_W8_PROJ") == "1":
++        from .sm75_draft_int8 import install
++
++        install(s.model.model, logger)
+     logger.info("SM75 DFlash2 W8 candidate head enabled, %d rows per rank", ids.numel())
+     return True

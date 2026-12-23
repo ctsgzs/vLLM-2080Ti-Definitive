@@ -929,3 +929,157 @@ The limit remains 1,048,576 tokens for one request.
 Run `python3 tests/standalone_tests/test_sm75_wave19.py` in the image
 on one idle SM75 GPU to compare the two kernel paths during graph
 replay and the gathered bytes across consecutive and fallback steps.
+
+## Wave 20 experimental verification and drafting on v35
+
+Build on Wave 19 above. Keep its v35 weights, greedy DFlash2 K7 proposals,
+standard rejection, MTP off, Q4-BMS KV, FP8 indexer, PLE lock and four slots.
+Set `TEST_GPU` to a free SM75 GPU index. Run the checks **before** starting
+the server. Reuse the Triton cache mount and `TRITON_CACHE_DIR` from
+the launcher when warming a new installation. First-use compilation can
+be visible to a client.
+
+```bash
+docker build --network=none -f docker/sm75/qwen4/wave20/Dockerfile -t vllm-local:qwen4-w20d .
+export IMAGE=vllm-local:qwen4-w20d
+cache="${CACHE_ROOT:-$PWD/.cache/vllm}/vllm035"
+mkdir -p "$cache"
+for t in tail multislot dflash2_depth dense marlin wave20; do
+  docker run --rm --network none --gpus "device=$TEST_GPU" \
+    -v "$cache:/vllm-cache" -e TRITON_CACHE_DIR=/vllm-cache/triton \
+    -v "$PWD/tests/standalone_tests:/tests:ro" --entrypoint python3 \
+    "$IMAGE" "/tests/test_sm75_${t}.py"
+done
+export SM75_DFLASH2_W8_PROJ=1 SM75_DFLASH2_DEPTH_V35=1
+```
+
+Use the Wave 19 launch command with this image and a fresh disk KV directory.
+Replace any inline image assignment. Both new switches default off. Unset both
+and select the previous image and its cache directory to roll back.
+
+* The image updates the existing Wave 14 SM75 routes. Q4-BMS split-K
+  gathers 128 addresses at a time, loads K and V together and looks up two
+  NF4 values per byte. The K7 GDN kernel stages the recurrent state earlier.
+  Four FP8 projection shapes use narrower tiles. Single-warp INT4 expert
+  down projections write weighted outputs directly.
+* Joint top-k/top-p on eight rows of 248,320 logits on SM75 can scan the
+  vocabulary in parallel. The search still sees candidates in vocabulary
+  order. Duplicate removal stays on the original path when a tie is cut.
+  The optimization skips batches with rows requiring top-p alone.
+* `SM75_DFLASH2_W8_PROJ=1` needs `SM75_DFLASH2_W8=1`. It adds per-output
+  INT8 copies of 31 FP16 draft projections per rank for eight-row graph
+  capture. Check for `W8A16 staged 31 local draft projections`. Other row
+  counts and eager calls keep FP16. The extra 142.75 MiB per card reduced
+  shared GPU KV capacity from 1,493,005 to 1,447,868 tokens. The 1,048,576
+  limit is for one request. No model files are rewritten.
+* `SM75_DFLASH2_DEPTH_V35=1` needs the Wave 19 depth and router switches.
+  It scores all seven possible prefixes on eligible single-request K7 replays,
+  including sampled requests. A logistic fit estimates conditional acceptance
+  from the leading draft score's log odds, its gap to the runner-up and its
+  position. Expected yield includes one target token. Cost tables use mean
+  per-prompt median step times from Wave 19's 4K code and Chinese sweep.
+  The prefix mask stops at a fully verified target row. Proposal changes and
+  random draw order can change seeded outputs. The full target vocabulary,
+  sampling parameters and standard rejection rule are preserved.
+
+### What the individual tests showed
+
+Captured graph comparisons on RTX 2080 Ti with synthetic inputs gave these
+times in microseconds. The units of work differ. These savings cannot be
+added to predict request latency.
+
+| Operation | Reference | Candidate |
+|---|---:|---:|
+| QSA split and merge, 8 rows, 2,048 visible tokens | 65.34 | 49.27 |
+| Same, 1,048,576 visible tokens, sparse selection | 59.72 | 41.70 |
+| GDN, FP32 state, paired across depths on one card | 19.20 | 18.69 |
+| INT4 expert down, paired over seven routing patterns | 22.78 | 21.68 |
+| 150 FP8 projections, median | 1,643.12 | 1,611.57 |
+| Joint top-k/top-p prototype, normal random logits | 334.43 | 118.78 |
+| 31 draft projections, FP16 vs W8A16 | 649.42 | 346.44 |
+
+We collected 4,919 steps with 17,176 exposed draft positions on ten synthetic
+prompts for calibration. Ten different prompts supplied 8,287 validation
+positions. 12 score adjustments gained at most 2.2 expected matches per
+1,000 exposed positions on the fixed paths. A lookahead reranker reduced
+actual LRU yield from 5.276 to 5.051 tokens/step on seeds 18 and 19. We
+left the selector unchanged.
+
+On a W8A16 pilot, alternating the new depth policy off/on in one process
+raised seven mixed cases at temperature 0.7 from 235.55 to 249.13 tok/s.
+LRU seeds 24–26 went from 380.41 to 366.96. Steps shortened from 13.13 to
+12.95 ms but yield fell from 5.00 to 4.75. The switch is experimental.
+An earlier pilot compiling a new sampler took 7.21 s to first content
+and decoded at 238.01 tok/s on its first LRU request. Three warm repeats
+pooled at 374.27. Neither pilot enters the comparison below.
+
+### Wave 19 and Wave 20 on the same prompts
+
+We ran Wave 19 again, then the Wave 20 image with both switches enabled.
+Each fresh container used its own disk KV directory. We kept the Wave 19
+hardware, model, precision and streaming method above, including the 250 W
+limit per card. The keeper reported full PLE residency before and after each
+request. After two warmups, each image ran 41 serial requests with thinking
+off, a fresh salt and zero cached tokens. Decode pools completion tokens
+minus one per response over first-to-last content time. Step time divides
+that same interval by the number of speculative steps.
+
+We used the public Shale LRU + TTL prompt linked above, temperature 0.7,
+top-p 0.9, top-k 20, presence penalty 0.4. We reserved seeds 21–23 for the
+final comparison. The mixed and fixed tasks and their settings match Wave 19.
+Only fixed tasks force 512 output tokens. Indented rows are subsets.
+These are v35 measurements. We did not run the Shale engine in this test.
+
+| Task, temperature | Requests | Wave 19 tok/s | Wave 20 tok/s | Change | ms/step 19 → 20 |
+|---|---:|---:|---:|---:|---:|
+| LRU 18–23, 0.7 | 6 | 371.79 | 391.55 | +5.32% | 13.45 → 13.04 |
+| ↳ 18–20 | 3 | 382.82 | 396.81 | +3.65% | 13.53 → 13.09 |
+| ↳ 21–23 | 3 | 360.60 | 385.11 | +6.80% | 13.37 → 12.97 |
+| Mixed, 0 | 12 | 244.64 | 255.78 | +4.55% | 11.73 → 11.71 |
+| ↳ Chinese, 0 | 6 | 169.25 | 181.28 | +7.11% | 11.46 → 11.41 |
+| ↳ Python, 0 | 2 | 402.80 | 397.83 | -1.23% | 12.29 → 12.41 |
+| Mixed, 0.7 | 12 | 246.00 | 254.10 | +3.29% | 12.54 → 11.95 |
+| ↳ Chinese, 0.7 | 6 | 171.44 | 172.09 | +0.38% | 12.40 → 11.68 |
+| ↳ Python, 0.7 | 2 | 375.82 | 379.77 | +1.05% | 12.74 → 12.32 |
+| Fixed, 0 | 9 | 281.33 | 280.22 | -0.40% | 12.70 → 12.45 |
+
+LRU decode by seed was 392.56 / 388.42 / 367.11 / 351.66 / 369.63 /
+362.14 → 399.37 / 395.90 / 395.40 / 380.47 / 391.74 / 381.66 tok/s.
+All six improved. None reached 400. Tokens per step rose from 4.999
+to 5.104, with first-proposal acceptance at 84.96% → 86.31% and all
+seven accepted on 35.15% → 36.29% of steps. At the measured 13.036 ms
+per step reaching 400 tok/s requires 5.214 tokens per step. At unchanged
+yield it requires 12.760 ms. Seed 21 had the shortest steps (12.801 ms)
+but the lowest yield (4.870). It would need 12.176 ms at that yield.
+These are arithmetic break-even points. Generated text and lengths varied.
+
+The first LRU request took 0.222 → 7.581 s to first content. The new
+Triton sampler compiled a one-row specialization at first use. Including
+that wait, total completion tokens divided by total wall time **fell**
+from 366.89 to 354.79 tok/s. Seeds 21–23 alone reached 356.10 → 379.48
+on that measure. The standalone check now exercises one-row sampling
+as well. We have not measured first-request latency on a fresh installation
+after that addition.
+
+We kept the server warm and repeated seeds 18–20 with fresh salts.
+They reached 417.97 / 399.45 / 397.07 tok/s, pooled at 404.97 for decode
+and 398.48 end to end. Three new seeds (27–29) reached 385.57 / 379.00 /
+410.12 tok/s, pooled at 390.99 for decode. First content took 0.174–0.201 s
+across these six runs. Two of the twelve Wave 20 measurements reached
+400 tok/s. The repeats had different outputs and are excluded from the table.
+
+All code blocks in the 12 primary LRU answers compiled. The implementations
+passed basic get, update, eviction and expiration checks. We did not establish
+thread safety or constant-time complexity. The two-temperature mixed runs
+passed JSON, counting and log extraction on both images. The generated
+Python tests passed in 4/4 Wave 20 answers and 3/4
+Wave 19 answers. A greedy baseline answer failed its own recency assertion.
+These small checks cannot establish general quality or identical outputs.
+
+Cold retrieval found every tag. Prompt tokens per second to first content
+were 8,790.83 → 8,744.82 at 34,020 tokens and 8,740.75 → 8,702.82 at
+115,818 tokens, one run per size and image. Separately, Wave 20 returned
+all three markers from 999,897 uncached tokens in 144.53 s, with first
+content at 144.26 s. Four concurrent retrievals, an image, a tool call with
+result replay and strict JSON passed. After a GPU prefix reset the
+34,020-token request hit 32,256 cached tokens and read 13 disk KV files.

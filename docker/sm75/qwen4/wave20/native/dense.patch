@@ -1,0 +1,97 @@
+--- a/dense14.cu
++++ b/dense14.cu
+@@ -22,47 +22,56 @@
+     return __float2half(y*__half2float(scale));
+ }
+
+-template<int M, int W>
++template<int M, int W, bool HalfTile>
+ __global__ void proj(const half* __restrict__ x,const uint4* __restrict__ weight,
+                      const half* __restrict__ scale, float* __restrict__ scratch,
+                      half* __restrict__ out,int n,int k) {
+     const int lane=threadIdx.x&31, warp=threadIdx.x>>5, g=lane>>2, t=lane&3;
+-    const int tile=blockIdx.x, split=blockIdx.y;
++    // A 32-column CTA doubles the grid without changing split-K or MMA order.
++    constexpr int N=HalfTile?32:64, J=N/16, Unroll=HalfTile?4:2;
++    const int tile=HalfTile?blockIdx.x/2:blockIdx.x, split=blockIdx.y;
++    const int part=HalfTile?(blockIdx.x&1):0;
+     x+=(M==1?0:g*k)+2*t;
+     // Swap the low group bit and high row bit: contiguous 512-byte
+     // warp loads, without changing any Marlin bytes or token layout.
+-    weight+=tile*64+8*(g>>1)+2*t+(g&1);
+-    float acc[4][4]={};
++    weight+=tile*64+32*part+8*(g>>1)+2*t+(g&1);
++    float acc[J][4]={};
+     // Each warp gets 16x64 bytes. Lane's 32 bytes hold four groups
+     // of channel pairs 8 apart, with k packed [2t, 2t+8, 2t+1, 2t+9].
+-    #pragma unroll 2
++    #pragma unroll Unroll
+     for(int j=split*W+warp;j<k/16;j+=gridDim.y*W) {
+         const uint4 q0=__ldg(weight+j*n);
+-        const uint4 q1=__ldg(weight+j*n+32);
++        uint4 q1={};
++        if constexpr (!HalfTile) q1=__ldg(weight+j*n+32);
+         const unsigned x0=__ldg(reinterpret_cast<const unsigned*>(x+16*j));
+         const unsigned x1=__ldg(reinterpret_cast<const unsigned*>(x+16*j+8));
+         const unsigned q[8]={q0.x,q0.y,q0.z,q0.w,q1.x,q1.y,q1.z,q1.w};
+         #pragma unroll
+-        for(int i=0;i<4;++i) {
++        for(int i=0;i<J;++i) {
+             mma(acc[i],half_pair(q[2*i]),half_pair(q[2*i+1]),x0);
+             mma(acc[i],half_pair(q[2*i]>>8),half_pair(q[2*i+1]>>8),x1);
+         }
+     }
+-    __shared__ float sh[W][M][68];
++    __shared__ float sh[W][M][HalfTile?32:68];
+     #pragma unroll
+-    for(int j=0;j<4;++j) {
++    for(int j=0;j<J;++j) {
+         #pragma unroll
+         for(int z=0;z<4;z++) {
+             int token=2*t+(z&1);
+-            if (token < M) sh[warp][token][16*(j&1)+(g>>1)+32*(g&1)+4*(j>>1)+8*(z>>1)] = acc[j][z];
++            // XOR the bank with the row to spread simultaneous stores.
++            const int c=16*(j&1)+(g>>1)+(HalfTile?4:32)*(g&1)+4*(j>>1)+8*(z>>1);
++            if (token < M) sh[warp][token][HalfTile?c^(4*token):c] = acc[j][z];
+         }
+     }
+     __syncthreads();
+-    for(int i=threadIdx.x;i<M*64;i+=32*W) {
+-        float sum=sh[0][i/64][i&63];
++    #pragma unroll
++    for(int i=threadIdx.x;i<M*N;i+=32*W) {
++        const int token=i/N, c=i%N, addr=HalfTile?c^(4*token):c;
++        float sum=sh[0][token][addr];
+         #pragma unroll
+-        for(int w=1;w<W;++w) sum+=sh[w][i/64][i&63];
+-        const int col=tile*64+(i&63), pos=i/64*n+col;
++        for(int w=1;w<W;++w) sum+=sh[w][token][addr];
++        // Marlin bit 2 selects the high 32 columns within the original tile.
++        const int col=tile*64+(HalfTile?(c&~4)+8*(c&4)+4*part:c), pos=token*n+col;
+         if (gridDim.y==1) out[pos]=epilogue(sum,scale,col);
+         else scratch[split*n*M+pos]=sum;
+     }
+@@ -75,17 +84,19 @@
+     for(int j=1;j<splits;j++) y+=scratch[j*mn+i];
+     out[i]=epilogue(y,scale,i%n);
+ }
+-template<int M>
++template<int M, bool HalfTile=false>
+ void launch(const half* x,const uint4* q,const half* s,float* tmp,half* y,int n,int k,
+             int w,int splits,cudaStream_t st) {
+-    dim3 grid(n/64,splits);
+-    if(w==4) proj<M,4><<<grid,128,0,st>>>(x,q,s,tmp,y,n,k);
+-    else proj<M,8><<<grid,256,0,st>>>(x,q,s,tmp,y,n,k);
++    dim3 grid(n/(HalfTile?32:64),splits);
++    if(w==4) proj<M,4,HalfTile><<<grid,128,0,st>>>(x,q,s,tmp,y,n,k);
++    else proj<M,8,HalfTile><<<grid,256,0,st>>>(x,q,s,tmp,y,n,k);
+     if(splits>1) reduce<<<(M*n+127)/128,128,0,st>>>(tmp,s,y,n,M*n,splits);
+ }
+ }
+ extern "C" void dense14(const half* x,const uint4* q,const half* s,float* tmp,half* y,int m,int n,int k,
+                         int w,int splits,cudaStream_t st) {
+     if(m==1) launch<1>(x,q,s,tmp,y,n,k,w,splits,st);
++    if(m==8 && ((k==2048 && (n==6144 || n==2048 || n==512)) || (k==256 && n==2048)))
++        return launch<8,true>(x,q,s,tmp,y,n,k,w,splits,st);
+     if(m==8) launch<8>(x,q,s,tmp,y,n,k,w,splits,st);
+ }
