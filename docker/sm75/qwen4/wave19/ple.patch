@@ -1,0 +1,65 @@
+--- a/vllm/models/qwen4_exp/nvidia/ngram_embedding.py
++++ b/vllm/models/qwen4_exp/nvidia/ngram_embedding.py
+@@ -211,6 +211,22 @@
+         self._nf4_codebook = torch.tensor(
+             _PLE_NF4_LEVELS, dtype=torch.float32, device=device
+         )
++        self._sm75_enqueue = None
++        if (
++            pin
++            and os.getenv("SM75_PLE_ASYNC") == "1"
++            and os.getenv("SM75_PLE_READAHEAD") != "1"
++            and torch.cuda.get_device_capability(device) == (7, 5)
++        ):
++            import ctypes
++            from pathlib import Path
++
++            lib = ctypes.CDLL(str(Path(__file__).with_name("_sm75_ple.so")))
++            self._sm75_enqueue = lib.enqueue_gather
++            self._sm75_enqueue.argtypes = [ctypes.c_void_p] * 4 + [
++                ctypes.c_int, ctypes.c_int64, ctypes.c_int
++            ]
++            self._sm75_enqueue.restype = ctypes.c_int
+         self._nf4_mmap_enabled = True
+         logger.info(
+             "Enabled shared NF4-g32 mmap PLE table: %s (rows=%d, %.2f GiB)",
+@@ -309,6 +325,25 @@
+             self._pending_stage_future.result()
+             self._pending_stage_future = None
+         super().copy_ids_to_host(ids)
++
++    def _stage_sm75_async(self, ids: torch.Tensor) -> None:
++        # The ID copy, gather, H2D and next consumer share the model stream.
++        # copy_ids_to_host also drains a prior threaded prefill if needed.
++        self.copy_ids_to_host(ids)
++        table = self._nf4_table
++        err = self._sm75_enqueue(
++            torch.cuda.current_stream(ids.device).cuda_stream,
++            self._host_ids.data_ptr(),
++            table.data_ptr(),
++            self._nf4_host.data_ptr(),
++            ids.numel(),
++            table.shape[0],
++            table.shape[1],
++        )
++        if err:
++            raise RuntimeError(f"SM75 PLE host function launch failed: CUDA {err}")
++        n = ids.shape[0]
++        self._copy(self._nf4_staging[:n], self._nf4_host[:n])
+
+     def _stage_cpu_rows(self, num_tokens: int) -> None:
+         ids = self._host_ids[:num_tokens].flatten()
+@@ -1037,6 +1072,13 @@
+         and input_ids.device.type == "cuda"
+         and not torch.cuda.is_current_stream_capturing()
+     )
++    if _use_aux and num_tokens == 8 and len(modules) == 1:
++        module, embedding = modules[0]
++        if getattr(embedding, "_sm75_enqueue", None) is not None:
++            ids = module.compute_ngram_ids(input_ids, query_start_loc, ngram_context)
++            embedding._stage_sm75_async(ids)
++            logger.info_once("SM75 stream-ordered NF4 PLE gather active")
++            return
+     if _use_aux:
+         _main_stream = torch.cuda.current_stream(input_ids.device)
+         for module, embedding in modules:

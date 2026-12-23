@@ -1,0 +1,85 @@
+--- a/qwen4_sm75_decode.cu
++++ b/qwen4_sm75_decode.cu
+@@ -824,6 +824,65 @@
+   return (row * 16 + col) ^ ((row & 6) << 2);
+ }
+
++// Qwen4 K7 verification has exactly eight rows. Keep the original warp
++// operands and split-K order, but store each lane's four MMA values together.
++__global__ __launch_bounds__(128, 4) void sm75_hc_down_silu_m8_kernel(
++    const uint4* __restrict__ xn, const uint4* __restrict__ w_down,
++    half* __restrict__ lowrank_out, half* __restrict__ inj_out) {
++  const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, grp = lane >> 2;
++  const int tile = blockIdx.x, sk = blockIdx.y;
++  // One warp covers 256 FP16 values, or 32 uint4 vectors, of each row.
++  const int off = (sk * 4 + warp) * 32 + (lane & 3);
++  // An optional 17th tile writes just four injection rows. Reuse those
++  // rows in unused MMA lanes without accessing any padding.
++  const int r0 = tile < 16 ? tile * 16 + grp : 256 + (grp & 3);
++  const int r1 = tile < 16 ? r0 + 8 : r0;
++  float4 d = {};
++#pragma unroll
++  for (int k = 0; k < 8; ++k) {
++    const uint4 a = __ldg(w_down + r0 * 1024 + off + 4 * k);
++    const uint4 b = __ldg(w_down + r1 * 1024 + off + 4 * k);
++    const uint4 x = __ldg(xn + grp * 1024 + off + 4 * k);
++    mma_m16n8k8_f32_f16(d.x, d.y, d.z, d.w, a.x, b.x, x.x, d.x, d.y, d.z, d.w);
++    mma_m16n8k8_f32_f16(d.x, d.y, d.z, d.w, a.y, b.y, x.y, d.x, d.y, d.z, d.w);
++    mma_m16n8k8_f32_f16(d.x, d.y, d.z, d.w, a.z, b.z, x.z, d.x, d.y, d.z, d.w);
++    mma_m16n8k8_f32_f16(d.x, d.y, d.z, d.w, a.w, b.w, x.w, d.x, d.y, d.z, d.w);
++  }
++
++  __shared__ float4 partial[4][32];
++  partial[warp][lane] = d;
++  __syncthreads();
++  const float* s = reinterpret_cast<const float*>(partial);
++  auto& scratch = g_sm75_hc_down_partial[tile];
++  scratch[sk][tid >> 4][tid & 15] =
++      s[tid] + s[128 + tid] + s[256 + tid] + s[384 + tid];
++
++  __threadfence();
++  __syncthreads();
++  __shared__ bool last;
++  if (tid == 0) {
++    unsigned prev = atomic_add_acq_rel_gpu(&g_sm75_hc_down_done[tile], 1u);
++    last = (prev + 1u == static_cast<unsigned>(kHcDownSplitK));
++    if (last) g_sm75_hc_down_done[tile] = 0u;
++  }
++  __syncthreads();
++  if (!last) return;
++
++  float sum = 0.f;
++#pragma unroll
++  for (int i = 0; i < kHcDownSplitK; ++i) {
++    sum += __ldcg(&scratch[i][tid >> 4][tid & 15]);
++  }
++  // Undo the lane-major order only once, after the last split.
++  const int m = ((tid >> 1) & 6) + (tid & 1);
++  const int col = (tid >> 4) + ((tid & 2) << 2);
++  if (tile < 16) {
++    lowrank_out[m * 256 + tile * 16 + col] = __float2half_rn(fast_silu(sum * 0.25f));
++  } else if (col < kHcCount) {
++    inj_out[m * kHcCount + col] = __float2half_rn(sum);
++  }
++}
++
+ template <int NTILES>
+ __global__ __launch_bounds__(128, 4) void sm75_hc_down_silu_tc_kernel(
+     const half* __restrict__ xn,            // [M, D]
+@@ -1371,7 +1430,15 @@
+   TORCH_CHECK(ctas <= kHcDownMaxRowTiles && D % 1024 == 0);
+   const dim3 grid(ctas, kHcDownSplitK);
+   const auto stream = c10::cuda::getCurrentCUDAStream();
+-  if (M <= 8) {
++  if (M == 8 && D == 8192 && R == 256 && w_down.size(1) == D &&
++      xn.is_contiguous() && w_down.is_contiguous() && lowrank_out.is_contiguous() &&
++      (!inj_out.has_value() || inj_out->is_contiguous())) {
++    sm75_hc_down_silu_m8_kernel<<<grid, 128, 0, stream>>>(
++        reinterpret_cast<const uint4*>(xn.data_ptr()),
++        reinterpret_cast<const uint4*>(w_down.data_ptr()),
++        reinterpret_cast<half*>(lowrank_out.data_ptr()),
++        inj_out.has_value() ? reinterpret_cast<half*>(inj_out->data_ptr()) : nullptr);
++  } else if (M <= 8) {
+     sm75_hc_down_silu_tc_kernel<1><<<grid, 128, 0, stream>>>(
+         reinterpret_cast<const half*>(xn.data_ptr()),
+         reinterpret_cast<const half*>(w_down.data_ptr()),
