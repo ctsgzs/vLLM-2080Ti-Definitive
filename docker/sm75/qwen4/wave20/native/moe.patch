@@ -1,0 +1,27 @@
+--- a/m14.cu
++++ b/m14.cu
+@@ -102,6 +102,24 @@
+             mma(acc[j],expand(q>>4,a),expand(q>>12,b),b1);
+         }
+     }
++    if constexpr (DOWN && W==1) {
++        // One warp already owns the complete MMA result. t selects a row
++        // pair, g the output column. Round to half before router weighting.
++        #pragma unroll
++        for (int p=0;p<2;++p) {
++            const int pair=token[2*t+p];
++            if (pair<rows) {
++                const half routing=__float2half(tw[pair]);
++                half* out=dst+pair*N+tile*64+g;
++                #pragma unroll
++                for(int j=0;j<4;++j) {
++                    out[j*16]=__hmul(__float2half(acc[j][p]),routing);
++                    out[j*16+8]=__hmul(__float2half(acc[j][p+2]),routing);
++                }
++            }
++        }
++        return;
++    }
+     __shared__ float buf[W][8][72];
+     #pragma unroll
+     for(int j=0;j<4;++j) {

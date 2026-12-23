@@ -1,0 +1,217 @@
+--- a/qsa_sm75_sparse.cu
++++ b/qsa_sm75_sparse.cu
+@@ -1235,12 +1235,42 @@
+ // 128 threads = 16 tokens x 8 threads/token (each thread decodes 32 consecutive dims = 16 bytes!).
+ // Wait: 8 threads/token -> thread g = tid & 7 handles dims [g*32 .. g*32+31] (16 packed bytes = 1 uint4!).
+ // Notice g in 0..3 => half_id = 0, g in 4..7 => half_id = 1!
+-// Total HBM loads per tile: 128 threads x 1 uint4 (payload) + 1 uint4 (mean, only when m_scale != 0)!
++// One byte selects two FP16 codes. Replicate each pair across banks so
++// arbitrary NF4 bytes in different lanes do not cause bank conflicts.
++__device__ __forceinline__ void fill_nf4_pairs(uint32_t s_lut[256][32], int tid) {
++    #pragma unroll
++    for (int offset = 0; offset < 256; offset += 16) {
++        int b = offset + (tid >> 3);
++        uint32_t p = uint32_t(k_nf4_lut_f16[b & 15]) | (uint32_t(k_nf4_lut_f16[b >> 4]) << 16);
++        reinterpret_cast<uint4*>(s_lut[b])[tid & 7] = make_uint4(p, p, p, p);
++    }
++}
++
++struct SplitQ4Lane {
++    uint4 qraw, mraw;
++    half ts_h, ms_h;
++};
++__device__ __forceinline__ SplitQ4Lane read_q4bms_lane(
++    const uint8_t* __restrict__ sb_ptr, int sub_t, bool valid, int tid
++) {
++    SplitQ4Lane p{};
++    if (valid) {
++        int g = tid & 7;
++        int half_id = g >> 2;
++        p.qraw = *reinterpret_cast<const uint4*>(sb_ptr + sub_t * 128 + g * 16);
++        p.mraw = *reinterpret_cast<const uint4*>(sb_ptr + Q4BMS_OFF_MEAN + g * 16);
++        p.ts_h = *reinterpret_cast<const half*>(sb_ptr + Q4BMS_OFF_TSCL + sub_t * 4 + half_id * 2);
++        p.ms_h = *reinterpret_cast<const half*>(sb_ptr + Q4BMS_OFF_MSCL + half_id * 2);
++    }
++    return p;
++}
++
++template<bool PAIRED = false>
+ __device__ __forceinline__ void decode_q4bms_to_lane(
+     const uint8_t* __restrict__ sb_ptr,
+     int sub_t, bool valid,
+-    const uint32_t s_lut[16][32],
+-    half* row, int tid
++    const uint32_t s_lut[][32],
++    half* row, int tid, const SplitQ4Lane* packed = nullptr
+ ) {
+     const int g = tid & 7;           // 32-dim chunk 0..7
+     const int half_id = g >> 2;      // 0 or 1
+@@ -1257,15 +1287,23 @@
+         return;
+     }
+
+-    // 1x LDG.128 for 32 4-bit NF4 codes
+-    uint4 qraw = *reinterpret_cast<const uint4*>(sb_ptr + sub_t * 128 + g * 16);
+-    half ts_h = *reinterpret_cast<const half*>(sb_ptr + Q4BMS_OFF_TSCL + sub_t * 4 + half_id * 2);
+-    half ms_h = *reinterpret_cast<const half*>(sb_ptr + Q4BMS_OFF_MSCL + half_id * 2);
++    // The split-K path has already issued both K and V loads.
++    uint4 qraw = PAIRED ? packed->qraw :
++        *reinterpret_cast<const uint4*>(sb_ptr + sub_t * 128 + g * 16);
++    half ts_h = PAIRED ? packed->ts_h :
++        *reinterpret_cast<const half*>(sb_ptr + Q4BMS_OFF_TSCL + sub_t * 4 + half_id * 2);
++    half ms_h = PAIRED ? packed->ms_h :
++        *reinterpret_cast<const half*>(sb_ptr + Q4BMS_OFF_MSCL + half_id * 2);
+     const half2 ts_h2 = __half2half2(ts_h);
+     const float ms_f = __half2float(ms_h);
+
++    auto lookup = [&](uint32_t byte) {
++        if constexpr (PAIRED) return s_lut[byte][bank];
++        return s_lut[byte & 15][bank] | (s_lut[byte >> 4][bank] << 16);
++    };
+     if (ms_f != 0.0f) {
+-        uint4 mraw = *reinterpret_cast<const uint4*>(sb_ptr + Q4BMS_OFF_MEAN + g * 16);
++        uint4 mraw = PAIRED ? packed->mraw :
++            *reinterpret_cast<const uint4*>(sb_ptr + Q4BMS_OFF_MEAN + g * 16);
+         const half2 ms_h2 = __half2half2(ms_h);
+         // IEEE FP16 exact trick: (0x6400 | u) = exact (1024.0 + u); subtracting 1032.0 gives exact (u - 8) in FP16!
+         const half2 neg1032_h2 = __float2half2_rn(-1032.0f);
+@@ -1275,9 +1313,7 @@
+             for (int p = 0; p < 4; ++p) {
+                 uint32_t qb = (qw >> (p * 8)) & 0xFFu;
+                 uint32_t mb = (mw >> (p * 8)) & 0xFFu;
+-                uint32_t l0 = s_lut[qb & 0xFu][bank];
+-                uint32_t l1 = s_lut[qb >> 4][bank];
+-                uint32_t qh_bits = l0 | (l1 << 16);
++                uint32_t qh_bits = lookup(qb);
+                 uint32_t mh_bits = 0x64006400u | (mb & 0xFu) | ((mb & 0xF0u) << 12);
+                 half2 u_signed = __hadd2(*reinterpret_cast<const half2*>(&mh_bits), neg1032_h2);
+                 half2 res = __hmul2(*reinterpret_cast<const half2*>(&qh_bits), ts_h2);
+@@ -1300,9 +1336,7 @@
+             #pragma unroll
+             for (int p = 0; p < 4; ++p) {
+                 uint32_t qb = (qw >> (p * 8)) & 0xFFu;
+-                uint32_t l0 = s_lut[qb & 0xFu][bank];
+-                uint32_t l1 = s_lut[qb >> 4][bank];
+-                uint32_t qh_bits = l0 | (l1 << 16);
++                uint32_t qh_bits = lookup(qb);
+                 half2 v = __hmul2(*reinterpret_cast<const half2*>(&qh_bits), ts_h2);
+                 out4[p] = *reinterpret_cast<const uint32_t*>(&v);
+             }
+@@ -1318,20 +1352,6 @@
+         *reinterpret_cast<uint4*>(dst + 8)  = make_uint4(o2[0], o2[1], o2[2], o2[3]);
+         *reinterpret_cast<uint4*>(dst + 12) = make_uint4(o3[0], o3[1], o3[2], o3[3]);
+     }
+-}
+-
+-__device__ __forceinline__ void load_decode_q4bms_tile(
+-    const uint8_t* __restrict__ cache_ptr,
+-    const int64_t* __restrict__ s_sb_off,   // byte offset of sub-block start (sb_po * stride_tok)
+-    const uint8_t* __restrict__ s_sub_t,    // token index within sub-block (0..15)
+-    const uint8_t* __restrict__ s_valid,
+-    const uint32_t s_lut[16][32],
+-    half s_kv[16][264],
+-    int tid
+-) {
+-    const int j = tid >> 3;
+-    decode_q4bms_to_lane(cache_ptr + s_sb_off[j], s_sub_t[j], s_valid[j] != 0,
+-                         s_lut, s_kv[j], tid);
+ }
+
+ // Materialize one request's visible prefix once per layer and prefill chunk.
+@@ -1673,7 +1693,7 @@
+ // ============================================================================
+ // Wave 4 Kernel C: Split-K PTX m16n8k8 QSA Decode (Q4-BMS, CUDA-Graph safe)
+ // ============================================================================
+-__global__ __launch_bounds__(128, 4) void qsa_sparse_paged_q4bms_sm75_decode_splitk_kernel(
++__global__ __launch_bounds__(128, 1) void qsa_sparse_paged_q4bms_sm75_decode_splitk_kernel(
+     const half* __restrict__ q_ptr,
+     const uint8_t* __restrict__ kv_cache_ptr,
+     const int32_t* __restrict__ indices_ptr,
+@@ -1734,17 +1754,16 @@
+
+     __shared__ __align__(16) half s_kv[16][264];
+     __shared__ __align__(16) float s_qk[4][16][8];
+-    __shared__ __align__(16) uint32_t s_lut[16][32];
++    __shared__ __align__(16) uint32_t s_lut[256][32];
+     __shared__ __align__(16) half s_p[8][16];
+     __shared__ float s_m[8];
+     __shared__ float s_l[8];
+     __shared__ float s_alpha[8];
+-    __shared__ int64_t s_k_sboff[16];
+-    __shared__ int64_t s_v_sboff[16];
+-    __shared__ uint8_t s_sub_t[16];
+-    __shared__ uint8_t s_valid[16];
+-
+-    fill_nf4_smem_lut(s_lut, tid);
++    __shared__ int64_t s_k_sboff[128];
++    __shared__ uint8_t s_sub_t[128];
++    __shared__ uint8_t s_valid[128];
++
++    fill_nf4_pairs(s_lut, tid);
+     rotate_q_row_to_smem(q_ptr + static_cast<int64_t>(row) * stride_q_row, stride_q_head,
+                          reinterpret_cast<half(*)[264]>(s_kv), warp_id, lane_id);
+     if (tid < 8) {
+@@ -1776,10 +1795,13 @@
+     const int h1 = h0 + 1;
+
+     for (int t = t_start; t < t_end; t += 16) {
+-        if (tid < 16) {
++        // Gather addresses for eight consecutive tiles once per CTA.
++        // The barrier at each tile end prevents overwriting live offsets.
++        const int local = (t - t_start) & 127;
++        if (local == 0) {
+             int idx_pos = t + tid;
+             uint8_t v = 0, st = 0;
+-            int64_t k_off = 0, v_off = 0;
++            int64_t k_off = 0;
+             if (req_valid && idx_pos < t_end) {
+                 int tok = indices_ptr[idx_row_base + idx_pos];
+                 if (tok >= 0) {
+@@ -1793,7 +1815,6 @@
+                             st = static_cast<uint8_t>(page_off & 15);
+                             k_off = static_cast<int64_t>(phys_page) * stride_kv_block +
+                                     static_cast<int64_t>(sb_po) * stride_kv_token;
+-                            v_off = k_off + Q4BMS_SUB_HALF_BYTES;
+                         }
+                     }
+                 }
+@@ -1801,11 +1822,16 @@
+             s_valid[tid] = v;
+             s_sub_t[tid] = st;
+             s_k_sboff[tid] = k_off;
+-            s_v_sboff[tid] = v_off;
+-        }
+-        __syncthreads();
+-
+-        load_decode_q4bms_tile(kv_cache_ptr, s_k_sboff, s_sub_t, s_valid, s_lut, s_kv, tid);
++            __syncthreads();
++        }
++        const int kk0 = tid >> 3;
++        const int token = local + kk0;
++        const bool ok = s_valid[token] != 0;
++        const int st = s_sub_t[token];
++        const uint8_t* ptr = kv_cache_ptr + s_k_sboff[token];
++        const SplitQ4Lane k = read_q4bms_lane(ptr, st, ok, tid);
++        const SplitQ4Lane v = read_q4bms_lane(ptr + Q4BMS_SUB_HALF_BYTES, st, ok, tid);
++        decode_q4bms_to_lane<true>(ptr, st, ok, s_lut, s_kv[kk0], tid, &k);
+         __syncthreads();
+
+         {
+@@ -1827,7 +1853,7 @@
+         {
+             const int h = tid >> 4;
+             const int j = tid & 15;
+-            const bool valid = (s_valid[j] != 0);
++            const bool valid = (s_valid[local + j] != 0);
+             float score = -1.0e20f;
+             if (valid) {
+                 score = (s_qk[0][j][h] + s_qk[1][j][h] + s_qk[2][j][h] + s_qk[3][j][h]) * attn_scale_log2e;
+@@ -1857,7 +1883,7 @@
+             s_p[h][j] = __float2half(p);
+         }
+
+-        load_decode_q4bms_tile(kv_cache_ptr, s_v_sboff, s_sub_t, s_valid, s_lut, s_kv, tid);
++        decode_q4bms_to_lane<true>(ptr, st, ok, s_lut, s_kv[kk0], tid, &v);
+         __syncthreads();
+
+         {
